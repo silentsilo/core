@@ -76,6 +76,7 @@ fn crashed_silo(dir: &Path, name_in_old_work_dir: &str) -> PathBuf {
 /// yet in it.
 #[test]
 fn after_a_crash_1_0_0_opens_the_silo_from_the_snapshot() {
+    silentsilo_fixture::sqlite_ready();
     let dir = tempfile::tempdir().unwrap();
     let root = crashed_silo(dir.path(), "vault.sqlcipher");
 
@@ -93,6 +94,7 @@ fn after_a_crash_1_0_0_opens_the_silo_from_the_snapshot() {
 /// afterwards.
 #[test]
 fn after_a_lock_1_0_0_and_this_build_take_turns() {
+    silentsilo_fixture::sqlite_ready();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("silo");
     let session = VaultSession::provision(root.clone(), Uuid::new_v4(), "secret").unwrap();
@@ -154,6 +156,7 @@ fn after_a_lock_1_0_0_and_this_build_take_turns() {
 #[test]
 #[ignore = "benchmark: run with --release --ignored --nocapture"]
 fn unlock_and_snapshot_benchmark() {
+    silentsilo_fixture::sqlite_ready();
     let records: usize = std::env::var("SILENTSILO_BENCH_RECORDS")
         .ok()
         .and_then(|s| s.parse().ok())

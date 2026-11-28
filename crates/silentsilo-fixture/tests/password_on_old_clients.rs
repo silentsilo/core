@@ -111,6 +111,7 @@ fn assert_untouched(root: &Path, envelope: &[u8], marker: &[u8], who: &str) {
 
 #[tokio::test]
 async fn core_1_0_0_leaves_the_password_alone_and_takes_nothing_for_a_key() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_store_v1_0_0 as store_old;
     use silentsilo_sync_v1_0_0 as sync_old;
 
@@ -161,6 +162,7 @@ async fn core_1_0_0_leaves_the_password_alone_and_takes_nothing_for_a_key() {
 
 #[tokio::test]
 async fn core_1_6_1_leaves_the_password_alone_and_takes_nothing_for_a_key() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_store_v1_6_1 as store_old;
     use silentsilo_sync_v1_6_1 as sync_old;
 
@@ -207,6 +209,7 @@ async fn core_1_6_1_leaves_the_password_alone_and_takes_nothing_for_a_key() {
 
 #[tokio::test]
 async fn core_1_10_0_leaves_the_password_alone_and_takes_nothing_for_a_key() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_store_v1_10_0 as store_old;
     use silentsilo_sync_v1_10_0 as sync_old;
 
@@ -253,6 +256,7 @@ async fn core_1_10_0_leaves_the_password_alone_and_takes_nothing_for_a_key() {
 
 #[tokio::test]
 async fn core_1_10_4_leaves_the_password_alone_and_takes_nothing_for_a_key() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_store_v1_10_4 as store_old;
     use silentsilo_sync_v1_10_4 as sync_old;
 
@@ -299,6 +303,7 @@ async fn core_1_10_4_leaves_the_password_alone_and_takes_nothing_for_a_key() {
 
 #[tokio::test]
 async fn core_1_11_8_leaves_the_password_alone_and_takes_nothing_for_a_key() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_store_v1_11_8 as store_old;
     use silentsilo_sync_v1_11_8 as sync_old;
 
@@ -350,6 +355,7 @@ macro_rules! reconciles_keys_past_the_password_marker {
     ($name:ident, $store:ident, $sync:ident, $vault:ident, $label:literal) => {
         #[tokio::test]
         async fn $name() {
+            silentsilo_fixture::sqlite_ready();
             use $store as store_old;
             use $sync as sync_old;
             use $vault as vault_old;
@@ -416,6 +422,7 @@ macro_rules! follows_a_removal_whose_marker_carries_a_proof {
     ($name:ident, $store:ident, $sync:ident, $vault:ident, $label:literal) => {
         #[tokio::test]
         async fn $name() {
+            silentsilo_fixture::sqlite_ready();
             use $store as store_old;
             use $sync as sync_old;
             use $vault as vault_old;
@@ -498,6 +505,7 @@ follows_a_removal_whose_marker_carries_a_proof!(
 /// the password still does once the user is back on this build.
 #[tokio::test]
 async fn core_1_11_8_opens_a_folder_put_under_the_password_with_the_code_only() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_fixture::{FIXTURE_DEVICE_SECRET, silo_dir};
     use silentsilo_store_v1_11_8 as store_old;
     use silentsilo_sync_v1_11_8 as sync_old;
@@ -584,6 +592,7 @@ macro_rules! joins_a_password_only_silo_with_the_code {
     ($name:ident, $store:ident, $sync:ident, $vault:ident, $label:literal) => {
         #[tokio::test]
         async fn $name() {
+            silentsilo_fixture::sqlite_ready();
             use $store as store_old;
             use $sync as sync_old;
             use $vault as vault_old;
@@ -658,6 +667,7 @@ joins_a_password_only_silo_with_the_code!(
 
 #[tokio::test]
 async fn the_password_of_a_password_only_silo_opens_it_today() {
+    silentsilo_fixture::sqlite_ready();
     let (_dir, root) = password_only().await;
     let (dek, _) = open_with_code(&root).await;
     let StoredPassword::Envelope(envelope) = fetch_password_envelope(&*store(&root)).await.unwrap()

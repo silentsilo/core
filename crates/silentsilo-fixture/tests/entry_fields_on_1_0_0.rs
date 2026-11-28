@@ -64,6 +64,7 @@ fn as_1_0_0(records: Vec<silentsilo_vfs::OpRecord>) -> Vec<vfs_v1::OpRecord> {
 
 #[test]
 fn version_1_0_0_keeps_fields_and_history_through_replay_snapshot_and_rebuild() {
+    silentsilo_fixture::sqlite_ready();
     let vault_id = Uuid::new_v4();
     let (dek, kek) = ([7u8; 32], [9u8; 32]);
     let new = session(vault_id, dek, kek);
@@ -116,6 +117,7 @@ fn version_1_0_0_keeps_fields_and_history_through_replay_snapshot_and_rebuild() 
 
 #[test]
 fn the_largest_entry_this_build_saves_is_a_record_1_0_0_reads() {
+    silentsilo_fixture::sqlite_ready();
     let vault_id = Uuid::new_v4();
     let new = session(vault_id, [7; 32], [9; 32]);
     let vfs = Vfs::new(&new);

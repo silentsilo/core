@@ -1785,6 +1785,7 @@ fn seed() -> u64 {
 
 #[tokio::test]
 async fn a_1_6_1_device_beside_updated_ones_loses_nothing_and_breaks_nothing() {
+    silentsilo_fixture::sqlite_ready();
     work_dirs_for_this_test();
     let mut rng = Rng::new(seed());
     let mut fleet = Fleet::new(&[
@@ -1835,6 +1836,7 @@ async fn a_1_6_1_device_beside_updated_ones_loses_nothing_and_breaks_nothing() {
 
 #[tokio::test]
 async fn a_key_replaced_on_1_6_1_sends_updated_devices_to_rejoin_once() {
+    silentsilo_fixture::sqlite_ready();
     work_dirs_for_this_test();
     let mut rng = Rng::new(seed() + 1000);
     let mut fleet = Fleet::new(&[
@@ -2227,6 +2229,7 @@ fn lifecycle_seeds() -> Vec<u64> {
 
 #[test]
 fn random_lifecycles_lose_nothing_and_break_nothing() {
+    silentsilo_fixture::sqlite_ready();
     work_dirs_for_this_test();
     let events = std::env::var("SILENTSILO_LIFECYCLE_EVENTS")
         .map(|n| n.parse().expect("a number"))
@@ -2253,6 +2256,7 @@ fn random_lifecycles_lose_nothing_and_break_nothing() {
 /// Plans a random run once failed on, cut down to what the failure needed.
 #[test]
 fn lifecycle_regressions() {
+    silentsilo_fixture::sqlite_ready();
     work_dirs_for_this_test();
     let plans: &[&[Event]] = &[];
     for plan in plans {
@@ -2269,6 +2273,7 @@ fn lifecycle_regressions() {
 /// history again as new changes, and a folder purged meanwhile comes back.
 #[tokio::test]
 async fn a_1_6_1_rebuild_beside_a_dead_copy_writes_old_history_again() {
+    silentsilo_fixture::sqlite_ready();
     work_dirs_for_this_test();
     let mut rng = Rng::new(seed() + 2000);
     let mut fleet = Fleet::new(&[
@@ -2316,6 +2321,7 @@ async fn a_1_6_1_rebuild_beside_a_dead_copy_writes_old_history_again() {
 /// refuses the copy as unreachable and writes nothing.
 #[tokio::test]
 async fn a_1_6_1_device_writes_into_an_unplugged_folder() {
+    silentsilo_fixture::sqlite_ready();
     work_dirs_for_this_test();
     let mut fleet = Fleet::new(&[
         Spec {

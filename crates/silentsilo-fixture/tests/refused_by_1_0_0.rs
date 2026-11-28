@@ -67,6 +67,7 @@ fn applies_on_1_0_0(old: &vault_v1::VaultSession, new: &VaultSession) {
 
 #[test]
 fn a_name_1_0_0_ranks_onto_a_file_already_called_that_is_written_as_shown() {
+    silentsilo_fixture::sqlite_ready();
     let (old, new) = side_by_side();
     let vfs = Vfs::new(&new);
     let root = vfs.root_folder_id().unwrap();
@@ -100,6 +101,7 @@ fn a_name_1_0_0_ranks_onto_a_file_already_called_that_is_written_as_shown() {
 
 #[test]
 fn asking_outright_for_a_suffix_a_1_0_0_rank_gave_renames_its_holder_first() {
+    silentsilo_fixture::sqlite_ready();
     let (old, new) = side_by_side();
     // Written on 1.0.0: a second "x" ranked "X (2)".
     let (first, second) = {
@@ -125,6 +127,7 @@ fn asking_outright_for_a_suffix_a_1_0_0_rank_gave_renames_its_holder_first() {
 
 #[test]
 fn emptying_the_trash_moves_what_was_restored_out_of_a_trashed_folder_first() {
+    silentsilo_fixture::sqlite_ready();
     let (old, new) = side_by_side();
     let vfs = Vfs::new(&new);
     let root = vfs.root_folder_id().unwrap();
@@ -178,6 +181,7 @@ fn from_1_0_0(old: &vault_v1::VaultSession, new: &VaultSession) {
 
 #[test]
 fn a_purge_leaves_1_0_0_names_ranked_as_here() {
+    silentsilo_fixture::sqlite_ready();
     let (old, new) = side_by_side();
     // Written on 1.0.0: a second "a.txt" ranked "A (2).txt".
     let (gone, kept) = {
@@ -290,6 +294,7 @@ fn blob_of(new: &VaultSession, id: Uuid) -> Uuid {
 
 #[test]
 fn emptying_the_trash_keeps_a_conflict_copy_that_was_not_trashed() {
+    silentsilo_fixture::sqlite_ready();
     for _ in 0..8 {
         let (old, new) = side_by_side();
         let (_, original, copy) = with_a_conflict_copy(&old, &new);
@@ -305,6 +310,7 @@ fn emptying_the_trash_keeps_a_conflict_copy_that_was_not_trashed() {
 
 #[test]
 fn moving_a_file_then_emptying_the_trash_keeps_its_conflict_copy() {
+    silentsilo_fixture::sqlite_ready();
     for _ in 0..8 {
         let (old, new) = side_by_side();
         let (_, original, copy) = with_a_conflict_copy(&old, &new);
@@ -322,6 +328,7 @@ fn moving_a_file_then_emptying_the_trash_keeps_its_conflict_copy() {
 
 #[test]
 fn a_purge_names_the_conflict_copies_it_takes_along() {
+    silentsilo_fixture::sqlite_ready();
     // Which device's edit sorts first depends on the random device ids, and
     // only one order makes a copy 1.0.0 has and this build does not.
     for _ in 0..16 {
@@ -369,6 +376,7 @@ fn purge_after_concurrent_edits() {
 
 #[test]
 fn a_group_a_1_0_0_purge_left_unranked_refuses_every_rename_on_1_0_0_too() {
+    silentsilo_fixture::sqlite_ready();
     // Records from three devices, the purge from one on 1.0.0, which writes
     // no rename after it. 1.0.0 then keeps "a (3).txt" and "A (4).txt"
     // where its ranking says "a (2).txt" and "A (3).txt", and "a (2).txt" is
@@ -645,6 +653,7 @@ fn act(vfs: &Vfs, conn: &Connection, rng: &mut Rng) -> String {
 /// two must show the same tree. `SILENTSILO_GUARD_SEEDS` sets how many.
 #[test]
 fn a_1_0_0_device_applies_every_record_this_build_writes() {
+    silentsilo_fixture::sqlite_ready();
     let seeds: u64 = std::env::var("SILENTSILO_GUARD_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -698,6 +707,7 @@ fn a_1_0_0_device_applies_every_record_this_build_writes() {
 
 #[test]
 fn what_is_done_with_a_kept_edit_applies_on_1_0_0() {
+    silentsilo_fixture::sqlite_ready();
     // B emptied a trash holding a.txt while A, not having that, edited it.
     // This build keeps A's edit as a file of its own and 1.0.0 drops it, so
     // what this build then writes about that file names an id 1.0.0 never
@@ -794,6 +804,7 @@ fn what_is_done_with_a_kept_edit_applies_on_1_0_0() {
 
 #[test]
 fn a_name_with_a_direction_override_reads_the_same_on_1_0_0() {
+    silentsilo_fixture::sqlite_ready();
     // Typed names with these characters are refused, but every release
     // before 1.11.5 accepted them and replay must keep giving the name every
     // other version gives: the same records, the same tree.

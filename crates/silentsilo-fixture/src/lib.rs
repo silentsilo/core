@@ -65,6 +65,16 @@ pub const FIXTURE_CODE: &str = "TEST-TEST-TEST-TEST-TEST-TEST-TEST-TEST";
 pub const FIXTURE_PASSWORD: &str = "fixture-lantern-gravel-oxidize-tuba";
 
 /// Where the two halves of a fixture live under its directory.
+/// SQLite and SQLCipher set up the way this build does, before an old core
+/// opens a connection. The old tags here share this build's libsqlite3-sys,
+/// each through its own rusqlite and its own `Once`: an old one starting
+/// SQLite first marks it initialised before SQLCipher has registered
+/// `sqlcipher_export`, and a connection this build opens meanwhile has no
+/// such function. Every test that runs an old core calls this first.
+pub fn sqlite_ready() {
+    silentsilo_vault::init_openssl();
+}
+
 pub fn silo_dir(root: &Path) -> PathBuf {
     root.join("silo")
 }

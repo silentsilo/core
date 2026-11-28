@@ -27,6 +27,7 @@ const BLOB: &str = "53534c4f000100400000111122223333444455556666777788889999aaaa
 
 #[test]
 fn the_sealed_envelope_still_decodes() {
+    silentsilo_fixture::sqlite_ready();
     let key = [7u8; 32];
     let plain = unseal_with_key(&from_hex(SEALED), &key)
         .expect("a sealed payload this build wrote can no longer be opened");
@@ -41,6 +42,7 @@ fn the_sealed_envelope_still_decodes() {
 
 #[test]
 fn the_blob_header_still_decodes() {
+    silentsilo_fixture::sqlite_ready();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("v.sslo");
     let out = dir.path().join("out.bin");
@@ -73,6 +75,7 @@ const OP_RECORD: &str = r#"{"op_id":"0f9a4d3e-2c1b-4a5d-8e7f-1234567890ab","lamp
 
 #[test]
 fn the_operation_record_still_decodes() {
+    silentsilo_fixture::sqlite_ready();
     let record = OpRecord::from_bytes(OP_RECORD.as_bytes())
         .expect("an operation record this build wrote can no longer be read");
 
@@ -97,6 +100,7 @@ fn the_operation_record_still_decodes() {
 
 #[test]
 fn a_record_written_now_still_looks_like_that() {
+    silentsilo_fixture::sqlite_ready();
     // The other direction. Decoding an old record is half the promise; the
     // other half is that today's writer produces something an old reader
     // would have recognised.
@@ -126,6 +130,7 @@ const UPSERT_PASSWORD: &str = r#"{"op_id":"aaaaaaaa-1111-4222-8333-444444444444"
 
 #[test]
 fn the_password_entry_still_travels_whole() {
+    silentsilo_fixture::sqlite_ready();
     let record = OpRecord::from_bytes(UPSERT_PASSWORD.as_bytes())
         .expect("a password operation this build wrote can no longer be read");
 
@@ -152,6 +157,7 @@ const RECOVERY_ENVELOPE: &str = r#"{"version":1,"kdf":{"algorithm":"argon2id","m
 
 #[test]
 fn the_recovery_envelope_still_decodes() {
+    silentsilo_fixture::sqlite_ready();
     let envelope: RecoveryEnvelope = serde_json::from_str(RECOVERY_ENVELOPE)
         .expect("a recovery envelope this build wrote can no longer be read");
 
@@ -180,6 +186,7 @@ const RECOVERY_ENVELOPE_TAGGED: &str = r#"{"version":1,"kdf":{"algorithm":"argon
 
 #[test]
 fn the_recovery_envelope_tag_still_verifies() {
+    silentsilo_fixture::sqlite_ready();
     let kek = silentsilo_crypto::ContentKek::from_bytes([0x4b; 32]);
     let envelope: RecoveryEnvelope =
         serde_json::from_str(RECOVERY_ENVELOPE_TAGGED).expect("a tagged envelope no longer reads");
@@ -203,6 +210,7 @@ fn the_recovery_envelope_tag_still_verifies() {
 /// republished, and says so rather than taking it.
 #[test]
 fn an_installed_1_0_0_client_opens_a_tagged_recovery_envelope() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_vault_v1_0_0 as v1_0_0;
 
     let dek = silentsilo_crypto::generate_dek();
@@ -260,6 +268,7 @@ const KEY_ENVELOPE_ANDROID_KEYSTORE: &str = r#"{"kind":"android-keystore","deriv
 
 #[test]
 fn the_secure_enclave_envelope_still_decodes() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_vault::{StoredFidoCredential, StoredFidoKeys};
 
     let key: StoredFidoCredential = serde_json::from_str(KEY_ENVELOPE_SECURE_ENCLAVE)
@@ -292,6 +301,7 @@ fn the_secure_enclave_envelope_still_decodes() {
 
 #[test]
 fn the_android_keystore_envelope_still_decodes() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_vault::{StoredFidoCredential, StoredFidoKeys};
 
     let key: StoredFidoCredential = serde_json::from_str(KEY_ENVELOPE_ANDROID_KEYSTORE)
@@ -336,6 +346,7 @@ fn the_android_keystore_envelope_still_decodes() {
 
 #[test]
 fn the_key_envelope_still_decodes() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_vault::{StoredFidoCredential, StoredFidoKeys};
 
     let current: StoredFidoCredential = serde_json::from_str(KEY_ENVELOPE)
@@ -376,6 +387,7 @@ const FIDO_JSON: &str = r#"{"version":1,"data":{"keys":[{"kind":"fido2","credent
 
 #[test]
 fn the_enrolled_keys_file_still_loads() {
+    silentsilo_fixture::sqlite_ready();
     // Through the real loader, not a bare serde call: the version envelope
     // and the refusal of newer ones are part of the format.
     let root = tempfile::tempdir().unwrap();
@@ -397,6 +409,7 @@ const MANIFEST: &str = r#"{"vault_id":"12345678-9abc-4def-8123-456789abcdef","ve
 
 #[test]
 fn the_manifest_still_decodes() {
+    silentsilo_fixture::sqlite_ready();
     let manifest: VaultManifest =
         serde_json::from_str(MANIFEST).expect("a manifest this build wrote can no longer be read");
 
@@ -412,6 +425,7 @@ fn the_manifest_still_decodes() {
 /// key written today. Its own code answers, not a description of it.
 #[test]
 fn an_installed_1_0_0_client_carries_device_keys_and_unlocks_with_its_own() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_vault::{Authority, StoredFidoCredential, StoredFidoKeys};
     use silentsilo_vault_v1_0_0 as v1_0_0;
 
@@ -544,6 +558,7 @@ async fn inbox_store() -> (tempfile::TempDir, silentsilo_store::FolderStore) {
 
 #[tokio::test]
 async fn the_inbox_item_still_imports() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_store::ObjectStore;
     use silentsilo_sync::inbox::{scan_inbox, stage_item};
 
@@ -580,6 +595,7 @@ async fn the_inbox_item_still_imports() {
 /// key rotation run over it, and the items still import afterwards.
 #[tokio::test]
 async fn an_installed_1_0_0_client_leaves_the_inbox_alone() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_store_v1_0_0::ObjectStore as _;
     use std::collections::HashSet;
 
@@ -630,6 +646,7 @@ const REVOCATION_MARKER: &str = concat!(
 
 #[tokio::test]
 async fn the_revocation_marker_still_revokes() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_store::ObjectStore;
     use silentsilo_vault::{StoredFidoCredential, StoredFidoKeys};
 
@@ -666,6 +683,7 @@ async fn the_revocation_marker_still_revokes() {
 /// envelopes: reads the envelopes, skips the marker, and a join still works.
 #[tokio::test]
 async fn an_installed_1_0_0_client_skips_revocation_markers() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_store_v1_0_0::ObjectStore as _;
 
     let dir = tempfile::tempdir().unwrap();

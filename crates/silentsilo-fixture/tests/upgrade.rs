@@ -744,6 +744,7 @@ fn check_upgrade(seed: u64, folder_names: &[&str]) -> Differences {
 
 #[test]
 fn a_long_history_from_1_0_0_reads_the_same_after_the_update() {
+    silentsilo_fixture::sqlite_ready();
     for seed in seeds(1..4) {
         check_upgrade(seed, FOLDER_NAMES);
     }
@@ -751,6 +752,7 @@ fn a_long_history_from_1_0_0_reads_the_same_after_the_update() {
 
 #[test]
 fn without_case_variant_folders_the_trash_matches_1_0_0_exactly() {
+    silentsilo_fixture::sqlite_ready();
     for seed in seeds(101..104) {
         let differences = check_upgrade(seed, FOLDER_NAMES_ONE_CASE);
         assert_eq!(differences.repaired, 0, "seed {seed}");
@@ -760,6 +762,7 @@ fn without_case_variant_folders_the_trash_matches_1_0_0_exactly() {
 #[test]
 #[ignore = "benchmark: run with --release --ignored --nocapture"]
 fn rebuild_on_first_unlock_after_the_update_benchmark() {
+    silentsilo_fixture::sqlite_ready();
     let records: usize = std::env::var("SILENTSILO_UPGRADE_RECORDS")
         .ok()
         .and_then(|s| s.parse().ok())

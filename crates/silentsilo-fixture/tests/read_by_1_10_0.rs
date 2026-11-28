@@ -83,6 +83,7 @@ fn as_current(key: &vault_old::StoredFidoCredential) -> silentsilo_vault::Stored
 
 #[tokio::test]
 async fn a_1_10_0_device_restores_from_storage_written_today() {
+    silentsilo_fixture::sqlite_ready();
     let (sources, _fresh) = sources().await;
     for (name, root) in sources {
         let store = old_store(&root);
@@ -223,6 +224,7 @@ async fn a_1_10_0_device_restores_from_storage_written_today() {
 
 #[tokio::test]
 async fn a_1_10_0_device_opens_the_silo_folder_written_today_and_keeps_its_keys() {
+    silentsilo_fixture::sqlite_ready();
     let (sources, _fresh) = sources().await;
     for (name, root) in sources {
         let scratch = tempfile::tempdir().unwrap();

@@ -85,6 +85,7 @@ fn mismatched(conn: &Connection) -> Vec<String> {
 
 #[test]
 fn a_losing_edit_received_after_the_winner_keeps_its_own_key() {
+    silentsilo_fixture::sqlite_ready();
     let vault_id = Uuid::new_v4();
     let root = silentsilo_vfs::root_folder_id_for(vault_id);
 

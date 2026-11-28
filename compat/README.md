@@ -30,6 +30,13 @@ never run SFTP, so the old russh is compiled, not used. `cargo audit` reads
 registry crates only: these are local sources and are not audited, which is
 why their advisories are not ignored in `.cargo/audit.toml`.
 
+Two rusqlite versions on one SQLite means two `Once`s that start it. An old
+tag that starts SQLite first marks it initialised before SQLCipher has
+registered `sqlcipher_export`, and a connection this build opens in that
+window has no such function (seen once on a Linux runner). So every fixture
+test that runs an old core calls `silentsilo_fixture::sqlite_ready()` first,
+which is this build's `init_openssl`.
+
 What the fixture no longer proves: the old tags run on this build's SQLite,
 not the one they shipped with. `crates/silentsilo-fixture/working-copies/`
 covers that: working copies an earlier SQLCipher wrote, opened by this one.

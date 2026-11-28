@@ -63,6 +63,7 @@ fn snapshot_with_a_purge() -> silentsilo_vfs::Snapshot {
 
 #[test]
 fn version_1_6_1_reads_a_snapshot_that_remembers_purges() {
+    silentsilo_fixture::sqlite_ready();
     let snapshot = snapshot_with_a_purge();
     let bytes = snapshot.to_bytes().unwrap();
     let old = silentsilo_vfs_v1_6_1::Snapshot::from_bytes(&bytes).expect("1.6.1 reads it");
@@ -81,6 +82,7 @@ fn version_1_6_1_reads_a_snapshot_that_remembers_purges() {
 
 #[test]
 fn version_1_0_0_reads_a_snapshot_that_remembers_purges() {
+    silentsilo_fixture::sqlite_ready();
     let snapshot = snapshot_with_a_purge();
     let bytes = snapshot.to_bytes().unwrap();
     let old = silentsilo_vfs_v1_0_0::Snapshot::from_bytes(&bytes).expect("1.0.0 reads it");

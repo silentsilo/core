@@ -1493,6 +1493,7 @@ fn seeds(default: std::ops::Range<u64>) -> Vec<u64> {
 
 #[tokio::test]
 async fn a_1_0_0_device_beside_updated_ones_loses_nothing_and_breaks_nothing() {
+    silentsilo_fixture::sqlite_ready();
     work_dirs_for_this_test();
     a_file_1_0_0_dropped_is_put_back_after_its_sweep().await;
     for seed in seeds(1..5) {

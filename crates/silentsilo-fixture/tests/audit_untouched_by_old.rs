@@ -64,6 +64,7 @@ fn gone(root: &Path, prefix: &str) -> bool {
 
 #[tokio::test]
 async fn version_1_0_0_compacts_and_sweeps_around_the_log() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_store_v1_0_0::FolderStore;
     use silentsilo_sync_v1_0_0 as sync;
 
@@ -88,6 +89,7 @@ async fn version_1_0_0_compacts_and_sweeps_around_the_log() {
 
 #[tokio::test]
 async fn version_1_6_1_compacts_and_sweeps_around_the_log() {
+    silentsilo_fixture::sqlite_ready();
     use silentsilo_store_v1_6_1::FolderStore;
     use silentsilo_sync_v1_6_1 as sync;
 

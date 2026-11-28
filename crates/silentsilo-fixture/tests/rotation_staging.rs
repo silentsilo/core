@@ -29,6 +29,7 @@ fn silo(dir: &Path) -> (MasterDek, ContentKek) {
 
 #[test]
 fn a_change_an_earlier_release_staged_is_carried_on_and_finished_here() {
+    silentsilo_fixture::sqlite_ready();
     let dir = tempfile::tempdir().unwrap();
     let (old, kek) = silo(dir.path());
     let new = generate_dek();
@@ -57,6 +58,7 @@ fn a_change_an_earlier_release_staged_is_carried_on_and_finished_here() {
 /// folder. It cannot finish it: back on this release, it finishes.
 #[test]
 fn an_earlier_release_neither_restarts_nor_reads_a_change_staged_here() {
+    silentsilo_fixture::sqlite_ready();
     let dir = tempfile::tempdir().unwrap();
     let (old, kek) = silo(dir.path());
     let new = generate_dek();
@@ -95,6 +97,7 @@ fn an_earlier_release_neither_restarts_nor_reads_a_change_staged_here() {
 /// silo to a key that never was in the folder.
 #[test]
 fn a_change_an_earlier_release_staged_is_finished_and_then_replaced() {
+    silentsilo_fixture::sqlite_ready();
     let dir = tempfile::tempdir().unwrap();
     let (old, kek) = silo(dir.path());
     let planted = generate_dek();
