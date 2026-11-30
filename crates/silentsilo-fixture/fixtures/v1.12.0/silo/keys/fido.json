@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "data": {
+    "keys": [
+      {
+        "kind": "fido2",
+        "derivation": "hmac-secret-v1",
+        "policy": "",
+        "credential_id": "736f66742d6b65792d30",
+        "public_key": "",
+        "key_slot": 0,
+        "rp_id": "silentsilo.com",
+        "label": "Cheia de test",
+        "wrapped_dek": "53534541014efd4c8282fa3c3be2133d4591ac35a1b30efe9d6399884c85f0e4c2e405b60b2fd14e7ad42eee51df35c503f85d58773ce6876f739823389a271e03",
+        "platform": false,
+        "revoked": false
+      },
+      {
+        "kind": "secure-enclave",
+        "derivation": "ecdh-p256-hkdf-sha256-v1",
+        "policy": "",
+        "credential_id": "666978747572652d656e636c6176653104e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+        "public_key": "",
+        "key_slot": 1,
+        "rp_id": "silentsilo.com",
+        "label": "MacBook Touch ID",
+        "wrapped_dek": "53534541015e3a0194dd710bd3712c7a6443a43fecff4ea01048c44d3b31d3abbaa7842c3e0cf23dc1565d68ec940c53a75410cc8ffadef3355eb3066fa8cea785",
+        "platform": true,
+        "revoked": false
+      },
+      {
+        "kind": "android-keystore",
+        "derivation": "keystore-aes-256-gcm-v1",
+        "policy": "",
+        "credential_id": "666978747572652d6b657973746f7265a5a5a5a5a5a5a5a5a5a5a5a55a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+        "public_key": "",
+        "key_slot": 2,
+        "rp_id": "silentsilo.com",
+        "label": "Telefonul Anei",
+        "wrapped_dek": "535345410100a4bfe2b2d30e23c3806630dc5251997c04c841267ab72189da666e54d30a0911613d7705f22d5dee05ef7a1c1102217bb328800b47b633751e37bd",
+        "platform": true,
+        "revoked": false,
+        "unconfirmed": true
+      }
+    ]
+  }
+}

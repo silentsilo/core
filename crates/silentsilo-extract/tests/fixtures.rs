@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use silentsilo_fixture::{FIXTURE_CODE, store_dir};
+use silentsilo_fixture::{FIXTURE_CODE, FIXTURE_PASSWORD, store_dir};
 
 fn fixture_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(silentsilo_fixture::fixtures_dir())
@@ -158,4 +158,50 @@ async fn the_extraction_tool_reads_every_fixture() {
             "{name}"
         );
     }
+}
+
+#[tokio::test]
+async fn the_extraction_tool_opens_with_the_unlock_password_where_storage_has_one() {
+    let mut checked = 0;
+    for dir in fixture_dirs() {
+        if !store_dir(&dir).join("unlock-password.env").is_file() {
+            continue;
+        }
+        checked += 1;
+        let name = dir.file_name().unwrap().to_string_lossy().to_string();
+        let store = silentsilo_extract::folder_store(&store_dir(&dir));
+        let by_code = silentsilo_extract::open(&*store, FIXTURE_CODE)
+            .await
+            .unwrap();
+        let by_password = silentsilo_extract::open_with(
+            &*store,
+            silentsilo_extract::Secret::Password(FIXTURE_PASSWORD),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{name}: the password no longer opens the backup: {e}"));
+        assert_eq!(by_password.file_count(), by_code.file_count(), "{name}");
+        assert_eq!(
+            by_password.trashed_count(),
+            by_code.trashed_count(),
+            "{name}"
+        );
+        assert_eq!(
+            by_password.password_count(),
+            by_code.password_count(),
+            "{name}"
+        );
+        assert!(
+            silentsilo_extract::open_with(
+                &*store,
+                silentsilo_extract::Secret::Password("fixture-wrong-guess"),
+            )
+            .await
+            .is_err(),
+            "{name}: opened with a wrong password"
+        );
+    }
+    assert!(
+        checked > 0,
+        "no fixture stores an unlock password: v1.12.0 should"
+    );
 }

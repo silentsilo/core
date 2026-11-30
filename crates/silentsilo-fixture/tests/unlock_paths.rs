@@ -4,11 +4,14 @@
 //! `compatibility.rs` opens each silo with its recovery code. An installed
 //! app mostly does not: it opens with the device secret until a key is
 //! enrolled, then with a key. The fixtures written from `v1.10.1` on hold
-//! keys and real content, so those paths have golden bytes too.
+//! keys and real content, so those paths have golden bytes too, and from
+//! `v1.12.0` on an unlock password, locally and in storage.
 
 use std::path::{Path, PathBuf};
 
-use silentsilo_fixture::{FIXTURE_CODE, FIXTURE_DEVICE_SECRET, fixture_wrap_key, silo_dir};
+use silentsilo_fixture::{
+    FIXTURE_CODE, FIXTURE_DEVICE_SECRET, FIXTURE_PASSWORD, fixture_wrap_key, silo_dir,
+};
 use silentsilo_vault::VaultSession;
 
 fn fixture_dirs() -> Vec<PathBuf> {
@@ -285,4 +288,76 @@ async fn every_blob_entry_and_inbox_item_decrypts_to_what_was_written() {
             "{name}: the inbox item is refused"
         );
     }
+}
+
+#[tokio::test]
+async fn the_unlock_password_opens_every_silo_that_has_one() {
+    let mut checked = 0;
+    for dir in rich_dirs() {
+        let name = name(&dir);
+        let (_scratch, silo) = copied_silo(&dir);
+        let store = silentsilo_store::StoreConfig::Folder {
+            path: silentsilo_fixture::store_dir(&dir),
+        }
+        .open()
+        .unwrap();
+        let stored = silentsilo_sync::unlock_password::fetch_password_envelope(&*store)
+            .await
+            .unwrap();
+        if !silentsilo_vault::password::has_unlock_password(&silo) {
+            assert!(
+                matches!(
+                    stored,
+                    silentsilo_sync::unlock_password::StoredPassword::Absent
+                ),
+                "{name}: storage holds a password the silo folder does not"
+            );
+            continue;
+        }
+        checked += 1;
+
+        let local = silentsilo_vault::password::load_password_envelope(&silo)
+            .unwrap_or_else(|e| panic!("{name}: the local envelope no longer loads: {e}"));
+        let silentsilo_sync::unlock_password::StoredPassword::Envelope(published) = stored else {
+            panic!("{name}: the envelope in storage no longer reads as one");
+        };
+        assert!(
+            published == local,
+            "{name}: storage and the silo folder differ"
+        );
+        assert!(local.meets_kdf_floor(), "{name}: under the KDF floor");
+
+        let dek = silentsilo_vault::password::unwrap_with_password(&local, FIXTURE_PASSWORD)
+            .unwrap_or_else(|e| panic!("{name}: the password no longer opens it: {e}"));
+        assert_eq!(dek.as_bytes(), dek_from_code(&silo).as_bytes(), "{name}");
+        let kek = silentsilo_vault::load_kek(&silo, &dek).unwrap();
+        assert!(
+            local.is_authentic_now(&kek, &dek),
+            "{name}: the envelope's tags no longer check"
+        );
+        assert!(
+            silentsilo_vault::password::unwrap_with_password(&local, "fixture-wrong-guess")
+                .is_err(),
+            "{name}: opened with a wrong password"
+        );
+
+        // The app's own path, as a locked device takes it.
+        let vault_id = silentsilo_vault::read_marker(&silo).unwrap().vault_id;
+        let (session, _meta) =
+            silentsilo_app::flows::open_with_password(silo.clone(), FIXTURE_PASSWORD, vault_id)
+                .unwrap_or_else(|e| {
+                    panic!("{name}: the app no longer opens it with the password: {e}")
+                });
+        let actual = silentsilo_fixture::digest_and_close(session).unwrap();
+        assert_eq!(
+            expected_tree(&dir),
+            tree(actual),
+            "{name}: the silo opened with its unlock password reads differently.\n\
+             The fixture is the released format. Fix the code, not the fixture."
+        );
+    }
+    assert!(
+        checked > 0,
+        "no fixture carries an unlock password: v1.12.0 should"
+    );
 }

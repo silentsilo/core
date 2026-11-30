@@ -1077,6 +1077,17 @@ entry, attachment and inbox item as decrypted, and whether each key
 envelope opens. `tests/read_by_1_10_0.rs` reads them, and a silo written
 by the current build, with core 1.10.0's own code.
 
+`v1.12.0` and its twin are the first with an unlock password: the same
+corpus, plus `unlock-password.env` in storage and
+`keys/unlock-password.json` in the silo folder, the same envelope, under
+`FIXTURE_PASSWORD`. `tests/unlock_paths.rs` opens each with the password,
+checks both tags and that storage and the silo folder agree, and reads the
+tree back through `flows::open_with_password`; the extraction tool opens the
+storage half with the password too. Their `expected.txt` reads the same as
+`v1.10.1`'s. No revocation marker is in them, so the marker's `proof` has no
+golden bytes here; `tests/password_on_old_clients.rs` has 1.10.4 and 1.11.8
+follow a marker that carries one.
+
 `fixtures/SHA256SUMS` pins every byte of every fixture
 (`tests/fixture_sums.rs`, or `sha256sum -c` in that folder). A new fixture
 directory appends its lines, printed by `cargo run -p silentsilo-fixture --

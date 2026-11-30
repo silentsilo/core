@@ -9,9 +9,10 @@ This repository has its own version line, separate from the desktop
 application's. A client pins a tag from here; the tag it pins is what its
 release notes should say.
 
-## [Unreleased]
+## [1.12.0] - unlock password
 
-A new persisted format: the unlock password envelope. No existing format
+A new persisted format, the unlock password envelope, and an optional
+`proof` in revocation markers, which earlier releases skip. No other format
 changed.
 
 ### Added
@@ -55,6 +56,9 @@ changed.
   with the code and not with the device secret. The rich fixture
   written today carries a password, so every older-release test reads
   storage that holds one.
+- The `v1.12.0` fixture pair, the first with an unlock password. Each
+  fixture that has one opens with it, in the app's path and in the
+  extraction tool.
 
 ### Fixed (since 1.12.0-beta.3)
 

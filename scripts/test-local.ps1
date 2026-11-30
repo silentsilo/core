@@ -40,6 +40,10 @@ if ($Stop) {
 }
 
 docker compose -f $compose up -d
+# A port Windows reserved (Hyper-V moves its ranges after a reboot) leaves the
+# container created but not running; `netsh interface ipv4 show
+# excludedportrange protocol=tcp` lists them.
+if ($LASTEXITCODE -ne 0) { throw 'docker compose could not start WebDAV and SFTP; is a port reserved?' }
 
 if (-not (Test-Path $minio)) {
     if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
