@@ -232,7 +232,7 @@ What each release does with the other's file, proven by
 
 | What | Where | Version | An older build meeting a newer one |
 |---|---|---|---|
-| Password export | any `*.silopwd` the person saves | `FORMAT_VERSION = 1` after the `SSPWEXPT` marker, `silentsilo-vault/passwords_export.rs` | From core 1.10.1; no earlier build opens these files. A newer version is refused by name with "update SilentSilo", never read in part |
+| Password export | any `*.silopwd` the person saves | `FORMAT_VERSION = 1` after the `SSPWEXPT` marker, `silentsilo-vault/passwords_export.rs`; the KDF parameters are in the header. From core 1.13 sealed with the unlock password's (Argon2id, 256 MiB) instead of the recovery code's (64 MiB), and the password in NFC; a reader tries NFC, then the password as typed, which is how earlier releases sealed it | From core 1.10.1; no earlier build opens these files. A newer version is refused by name with "update SilentSilo", never read in part. Every reader since 1.10.1 accepts 256 MiB (`silentsilo-fixture/tests/silopwd_on_old_clients.rs`) |
 
 Written by the desktop app's export, read by its import. After the marker
 and version: a little-endian `u16` length and a JSON header with the KDF
@@ -454,6 +454,24 @@ Absent from the JSON when there is none, so a release before 1.10.0 reads
 the envelope as before and drops the field when it rewrites it; a code
 regenerated there is not adopted by an updated device, which keeps its own
 and says so, as for `auth` above.
+
+From core 1.13 no date further ahead than 30 days (`RECOVERY_AHEAD_SECS`) is
+believed, tagged or not. Before, a storage writer with no key could plant an
+untagged envelope dated at the end of time: publishing held the real code
+back as "newer", and a code made after it was dated there too, so later
+regenerations no longer spread and a "turned off" marker came out too far
+ahead for the other devices to follow (audit H-09). Now:
+
+- a device keeps a newer stored envelope instead of publishing its own only
+  when that one is tagged (under the current vault key, or under the KEK
+  alone from 1.6 to 1.9) and dated within the limit
+  (`RecoveryEnvelope::date_is_believable`);
+- no envelope dated past the limit is adopted, joined with or used to date a
+  new code, and `date_after` never dates a code past it;
+- a "turned off" marker is dated at most half a day ahead
+  (`silentsilo_sync::recovery_off_date`).
+
+No field changed; an older release reads these envelopes as before.
 
 ## The unlock password envelope
 

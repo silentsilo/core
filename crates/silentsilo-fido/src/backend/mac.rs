@@ -124,8 +124,14 @@ pub fn derive_unlock_material(
 
     // The user named Touch ID, so a security key is not what they were
     // asked for. Say why it did not work rather than sending them to a
-    // drawer for hardware they did not mention.
-    if on == Some(Authenticator::ThisDevice) || fido2_ids.is_empty() {
+    // drawer for hardware they did not mention. A point changed outside
+    // this device is said too, whatever was asked: falling through to the
+    // security key opened the silo and the tampering went unnoticed.
+    let tampered = matches!(
+        &enclave_err,
+        Some(FidoError::UnlockFailed(said)) if said.ends_with("\u{1f}err.touchid_point_changed")
+    );
+    if on == Some(Authenticator::ThisDevice) || fido2_ids.is_empty() || tampered {
         return Err(enclave_err.unwrap_or_else(|| touch_id_refusal(&enclave_ids)));
     }
     ctap::derive_unlock_material(&fido2_ids, vault_id, on, opens)

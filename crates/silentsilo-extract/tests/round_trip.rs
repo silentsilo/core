@@ -341,6 +341,10 @@ async fn passwords_and_attachments_come_out_with_the_files() {
     )
     .unwrap();
     assert_eq!(whole[0]["password"], "hunter2");
+    closed_to_others(
+        &out_dir.path().join("_passwords"),
+        &["passwords.csv", "entries.json"],
+    );
 
     assert_eq!(
         std::fs::read(
@@ -428,6 +432,25 @@ async fn a_personal_activity_log_comes_out_with_the_files() {
         std::fs::read_to_string(out_dir.path().join("_activity/activity-log.jsonl")).unwrap();
     assert_eq!(jsonl.lines().count(), 2);
     assert!(read.devices[0].unproven_segments.is_empty(), "tagged");
+    closed_to_others(
+        &out_dir.path().join("_activity"),
+        &["activity-log.csv", "activity-log.jsonl"],
+    );
+}
+
+/// Passwords and the activity log are written in clear: on Unix only their
+/// owner may read them, folder and files alike.
+#[allow(unused_variables)]
+fn closed_to_others(dir: &std::path::Path, files: &[&str]) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(dir), 0o700, "{}", dir.display());
+        for file in files {
+            assert_eq!(mode(&dir.join(file)), 0o600, "{file}");
+        }
+    }
 }
 
 #[tokio::test]

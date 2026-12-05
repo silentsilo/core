@@ -1224,6 +1224,83 @@ mod reading {
     }
 
     #[tokio::test]
+    async fn a_forged_segment_on_the_first_copy_does_not_hide_the_real_one() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let host = Copies(vec![copy(a.path()), copy(b.path())], true);
+        let device = Device::new(&host);
+        let id = device.silo.id;
+        device.state.set_audit_log(id, true).unwrap();
+        run_sync_pass(&device.state, &host, &device.silo)
+            .await
+            .unwrap();
+        let public = device.spool().key().unwrap().unwrap().public().unwrap();
+        let other = Uuid::new_v4();
+        let (first, second) = (
+            FolderStore::new(a.path().to_path_buf()),
+            FolderStore::new(b.path().to_path_buf()),
+        );
+        for segment in their_segments(other, &public, &[2, 1, 1], &device.tags()) {
+            if segment.seq != 1 {
+                first.put(&segment.key(), segment.to_bytes()).await.unwrap();
+            }
+            second
+                .put(&segment.key(), segment.to_bytes())
+                .await
+                .unwrap();
+        }
+        // Storage put its own number 1 on the first copy only.
+        let forged = their_segments(other, &public, &[2, 3], &SegmentKey::new(&[1; 32]))
+            .pop()
+            .unwrap();
+        first.put(&forged.key(), forged.to_bytes()).await.unwrap();
+
+        let read = read_audit_log(&device.state, &host, &device.silo, &Reader::Silo)
+            .await
+            .unwrap();
+        let trail = read.devices.iter().find(|d| d.device == other).unwrap();
+        assert!(trail.refused_segments.is_empty(), "{trail:?}");
+        assert_eq!(trail.events, 4);
+    }
+
+    #[tokio::test]
+    async fn an_untagged_segment_kept_here_after_a_tagged_one_is_asked_for_again() {
+        let a = tempfile::tempdir().unwrap();
+        let host = Copies(vec![copy(a.path())], true);
+        let device = Device::new(&host);
+        let id = device.silo.id;
+        let store = FolderStore::new(a.path().to_path_buf());
+        device.state.set_audit_log(id, true).unwrap();
+        run_sync_pass(&device.state, &host, &device.silo)
+            .await
+            .unwrap();
+        let public = device.spool().key().unwrap().unwrap().public().unwrap();
+        let other = Uuid::new_v4();
+        let segments = their_segments(other, &public, &[1, 1, 1], &device.tags());
+        for segment in &segments {
+            store.put(&segment.key(), segment.to_bytes()).await.unwrap();
+        }
+        read_audit_log(&device.state, &host, &device.silo, &Reader::Silo)
+            .await
+            .unwrap();
+
+        // Kept here untagged, as an earlier read could have from a copy that
+        // held storage's version before the real one arrived.
+        let cache = device.silo.path.join(silentsilo_app::audit_read::CACHE_DIR);
+        let cached = cache.join(other.to_string()).join(format!("{:012}.seg", 2));
+        let mut untagged = segments[2].clone();
+        untagged.tag = None;
+        std::fs::write(&cached, untagged.to_bytes()).unwrap();
+
+        let read = read_audit_log(&device.state, &host, &device.silo, &Reader::Silo)
+            .await
+            .unwrap();
+        let trail = read.devices.iter().find(|d| d.device == other).unwrap();
+        assert!(trail.refused_segments.is_empty(), "{trail:?}");
+        assert_eq!(trail.events, 3);
+        assert_eq!(std::fs::read(&cached).unwrap(), segments[2].to_bytes());
+    }
+
+    #[tokio::test]
     async fn a_copy_that_cannot_be_read_is_named() {
         let (a, holder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let b = holder.path().join("b");

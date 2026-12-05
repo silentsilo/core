@@ -335,6 +335,37 @@ async fn a_published_key_joins_the_silo_and_a_wrong_wrap_key_leaves_nothing() {
     silentsilo_vault::clear_credentials(joined.vault_id);
 }
 
+/// H-09 at join: storage takes the real envelope, strips its tags and dates
+/// it at the end of time. The code still opens it, since the date is not in
+/// the key derivation; kept, the next code made here would be dated there.
+#[tokio::test]
+async fn a_recovery_envelope_dated_at_the_end_of_time_is_not_kept_at_join() {
+    let origin = origin().await;
+    let store = FolderStore::new(origin.storage.clone());
+    let mut moved = silentsilo_sync::fetch_recovery_envelope(&store)
+        .await
+        .unwrap()
+        .unwrap();
+    moved.created_at = i64::MAX;
+    moved.auth = None;
+    moved.auth_dek = None;
+    silentsilo_sync::push_recovery_envelope(&store, &moved)
+        .await
+        .unwrap();
+
+    let joined = recovery_join_begin(&store, &origin.code).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("silo");
+    let session = recovery_join_provision(&store, &joined, root.clone(), "secret-b")
+        .await
+        .unwrap();
+    drop(session);
+    assert!(
+        silentsilo_vault::load_recovery_envelope(&root).is_err(),
+        "an envelope dated at the end of time was kept"
+    );
+}
+
 #[tokio::test]
 async fn a_removed_key_whose_envelope_came_back_does_not_join() {
     let origin = origin().await;

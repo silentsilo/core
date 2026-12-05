@@ -713,11 +713,34 @@ impl ObjectStore for SftpStore {
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
         self.run(|sftp| async move {
             match sftp.remove_file(self.path_for(key)?).await {
-                Ok(()) => Ok(()),
+                Ok(()) => {}
                 // Already gone is the desired end state.
-                Err(e) if missing(&e) => Ok(()),
-                Err(e) => Err(StoreError::Other(format!("{key}: {e}"))),
+                Err(e) if missing(&e) => {}
+                Err(e) => return Err(StoreError::Other(format!("{key}: {e}"))),
             }
+            // A copy an overwrite set aside and failed to remove would be put
+            // back by the next listing, bringing back a key just revoked. Only
+            // keys that are written again can have one: blobs and records are
+            // written once, and listing their folders on every delete would
+            // cost a sweep a listing per blob. Best effort, like the removal
+            // in `replace`.
+            if !key.starts_with("blobs/") && !key.starts_with("ops/") {
+                let (folder, name) = key.rsplit_once('/').unwrap_or(("", key));
+                if let Ok(entries) = sftp.read_dir(self.path_for(folder)?).await {
+                    for entry in entries {
+                        let aside = entry.file_name();
+                        if set_aside_from(&aside) == Some(name) {
+                            let at = if folder.is_empty() {
+                                aside.clone()
+                            } else {
+                                format!("{folder}/{aside}")
+                            };
+                            let _ = sftp.remove_file(self.path_for(&at)?).await;
+                        }
+                    }
+                }
+            }
+            Ok(())
         })
         .await
     }

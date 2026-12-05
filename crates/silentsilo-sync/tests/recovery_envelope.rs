@@ -325,3 +325,125 @@ async fn a_newer_code_under_a_retired_key_gives_way_to_the_current_one() {
         .unwrap();
     assert!(held.is_authentic_now(&kek, &dek));
 }
+
+// ── H-09: a date storage made up ───────────────────────────────────────
+
+/// What a storage writer with no key can plant: no tag, dated at the end of
+/// time, so it reads as newer than any code a device will ever make.
+fn planted(silo: &Silo) -> RecoveryEnvelope {
+    let mut forged = silo.envelope(i64::MAX);
+    forged.auth = None;
+    forged.auth_dek = None;
+    forged
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+#[tokio::test]
+async fn publishing_writes_over_an_untagged_envelope_dated_at_the_end_of_time() {
+    let silo = Silo::new();
+    push_recovery_envelope(&silo.store, &planted(&silo))
+        .await
+        .unwrap();
+    let mine = silo.envelope(now());
+    let written =
+        silentsilo_sync::ensure_recovery_envelope(&silo.store, &mine, &silo.kek, &silo.dek)
+            .await
+            .unwrap();
+    assert!(written, "the real code was held back by a planted one");
+    let held = silentsilo_sync::fetch_recovery_envelope(&silo.store)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.salt, mine.salt);
+}
+
+#[tokio::test]
+async fn publishing_writes_over_a_tagged_envelope_dated_past_the_limit() {
+    // Only a holder of the keys can tag one; still, a date that far ahead
+    // would hold every later code back.
+    let silo = Silo::new();
+    let far = silo.envelope(now() + silentsilo_vault::RECOVERY_AHEAD_SECS + 3600);
+    push_recovery_envelope(&silo.store, &far).await.unwrap();
+    let mine = silo.envelope(now());
+    assert!(
+        silentsilo_sync::ensure_recovery_envelope(&silo.store, &mine, &silo.kek, &silo.dek)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn publishing_keeps_a_newer_code_another_device_made() {
+    // The ordinary case the check exists for, both tag generations.
+    let silo = Silo::new();
+    let mine = silo.envelope(now() - 100);
+    let newer = silo.envelope(now());
+    push_recovery_envelope(&silo.store, &newer).await.unwrap();
+    assert!(
+        !silentsilo_sync::ensure_recovery_envelope(&silo.store, &mine, &silo.kek, &silo.dek)
+            .await
+            .unwrap(),
+        "a newer code made on this silo was written over"
+    );
+
+    // From a release that wrote only the content KEK's tag.
+    let mut older_release = silo.envelope(now());
+    older_release.auth_dek = None;
+    push_recovery_envelope(&silo.store, &older_release)
+        .await
+        .unwrap();
+    assert!(
+        !silentsilo_sync::ensure_recovery_envelope(&silo.store, &mine, &silo.kek, &silo.dek)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn an_envelope_dated_past_the_limit_is_not_adopted_even_on_an_untagged_silo() {
+    // A silo no 1.6 device has touched follows untagged envelopes by date;
+    // the date still has to be believable, or the next code is stuck.
+    let silo = Silo::new();
+    let mut mine = silo.envelope(now() - 100);
+    mine.auth = None;
+    mine.auth_dek = None;
+    save_recovery_envelope(&silo.root, &mine).unwrap();
+    push_recovery_envelope(&silo.store, &planted(&silo))
+        .await
+        .unwrap();
+
+    let settled = silo.settle().await;
+    let kept = load_recovery_envelope(&silo.root).unwrap();
+    assert_eq!(kept.salt, mine.salt, "the planted envelope was adopted");
+    assert!(kept.created_at < now() + 60);
+    assert!(settled.refused_unauthenticated);
+}
+
+#[tokio::test]
+async fn turning_the_code_off_is_dated_where_the_other_devices_still_follow_it() {
+    let silo = Silo::new();
+    // A local date far ahead can only be one storage made up.
+    let at = silentsilo_sync::recovery_off_date(Some(i64::MAX));
+    assert!(at <= now() + 12 * 3600 + 5, "{at}");
+    silentsilo_sync::mark_recovery_disabled(&silo.store, &silo.kek, at)
+        .await
+        .unwrap();
+    assert_eq!(
+        silentsilo_sync::revoked_at(&silo.store, &silo.kek, silentsilo_sync::RECOVERY_MARKER_ID)
+            .await
+            .unwrap(),
+        Some(at),
+        "a device reading the marker ignores it"
+    );
+    // Ordinary dates: after the local code and after now.
+    let n = now();
+    assert!(silentsilo_sync::recovery_off_date(None) >= n);
+    assert!(silentsilo_sync::recovery_off_date(Some(n + 600)) >= n + 600);
+    assert!(silentsilo_sync::recovery_off_date(Some(n - 600)) >= n);
+}

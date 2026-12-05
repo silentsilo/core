@@ -144,6 +144,22 @@ pub(crate) fn marker_date_as_written(
 /// ever have it, and the key reconciliation already ignores it.
 pub const RECOVERY_MARKER_ID: &str = "recovery";
 
+/// The date to turn the recovery code off at: after the code this device
+/// holds (`local`, its date) and after now, so the marker covers it, but no
+/// further ahead than half a day. The other devices ignore a marker dated
+/// more than [`MARKER_CLOCK_SLACK_SECS`] past their clocks, and a local date
+/// far ahead can only be one storage made up.
+pub fn recovery_off_date(local: Option<i64>) -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    local
+        .unwrap_or(now)
+        .max(now)
+        .min(now.saturating_add(MARKER_CLOCK_SLACK_SECS / 2))
+}
+
 /// Records that the recovery code was turned off at `at`: every envelope
 /// made at or before then is dead, whichever device still holds one. The
 /// same sealed marker a key's removal leaves, which every earlier client

@@ -412,6 +412,41 @@ pub async fn activity_log(
     )))
 }
 
+/// A folder for what holds secrets in clear (passwords, the activity log):
+/// created, and on Unix closed to every other local user.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Writes a file only its owner can read on Unix: the passwords in clear,
+/// and the log of what was done with them.
+fn write_private(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+    #[allow(unused_mut)]
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // A file that was already there keeps its mode through `open`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes.as_ref())?;
+    file.sync_all()
+}
+
 /// Writes a personal activity log under `dest/_activity/`, as CSV and as
 /// JSON lines. Returns what it found, so the caller can say so.
 pub async fn write_activity_log(
@@ -423,15 +458,15 @@ pub async fn write_activity_log(
     if let ActivityLog::Read(read) = &log {
         let dir = dest.join("_activity");
         let io = |e: std::io::Error| ExtractError::Io(e.to_string());
-        std::fs::create_dir_all(&dir).map_err(io)?;
+        private_dir(&dir).map_err(io)?;
         let names = HashMap::new();
-        std::fs::write(
-            dir.join("activity-log.csv"),
+        write_private(
+            &dir.join("activity-log.csv"),
             silentsilo_audit::reading::to_csv(&read.entries, &names),
         )
         .map_err(io)?;
-        std::fs::write(
-            dir.join("activity-log.jsonl"),
+        write_private(
+            &dir.join("activity-log.jsonl"),
             silentsilo_audit::reading::to_jsonl(&read.entries, &names),
         )
         .map_err(io)?;
@@ -559,8 +594,7 @@ pub async fn extract(
         progress(done, total, "_passwords/passwords.csv");
         done += 1;
         let dir = dest.join("_passwords");
-        let write = std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(dir.join("passwords.csv"), csv));
+        let write = private_dir(&dir).and_then(|()| write_private(&dir.join("passwords.csv"), csv));
         match write {
             Ok(()) => out.written += 1,
             Err(e) => out
@@ -572,8 +606,7 @@ pub async fn extract(
         progress(done, total, "_passwords/entries.json");
         done += 1;
         let dir = dest.join("_passwords");
-        let write = std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(dir.join("entries.json"), json));
+        let write = private_dir(&dir).and_then(|()| write_private(&dir.join("entries.json"), json));
         match write {
             Ok(()) => out.written += 1,
             Err(e) => out

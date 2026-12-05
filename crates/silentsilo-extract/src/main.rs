@@ -97,6 +97,9 @@ fn parse() -> Result<Args, String> {
 }
 
 fn main() -> ExitCode {
+    // It holds every password of the silo in memory while it runs: no core
+    // dump may carry them out, as for the app. Best effort, like there.
+    let _ = silentsilo_vault::harden_process();
     // Double-clicked in Explorer: say how it is used and keep the window
     // open, instead of a console that flashes and closes.
     if std::env::args().len() == 1 {

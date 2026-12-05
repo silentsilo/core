@@ -37,6 +37,11 @@ version changed.
   X25519, since its devices pin the key for good.
 - `CRYPTO.md`, "Quantum computers": what a copy of storage taken today gives
   a quantum computer later, object by object.
+- `LogEntry::unproven`: an event from a segment nothing proves this silo
+  wrote. The CSV export gains an `unproven` column at the end ("yes" or
+  empty) and a JSON line an `"unproven": true` key, so these events are
+  marked wherever the log is read.
+- `Vfs::get_password`: one entry by id, for a check on a single entry.
 
 ### Changed
 
@@ -44,6 +49,51 @@ version changed.
   build offers X25519MLKEM768 first. It was already on through the S3 SDK;
   now it is asked for directly and a test holds it.
 - `hpke` is pinned to `=0.14.1`, with a known-answer X-Wing record.
+- A `.silopwd` export is sealed with the unlock password's Argon2id
+  parameters (256 MiB) instead of the recovery code's (64 MiB), and the
+  password in NFC. A reader tries NFC first, then the password as typed,
+  which is how earlier releases sealed it. Sizes in the manifest are added
+  with overflow checks and the decrypted entries are wiped on an error.
+
+### Fixed
+
+From the December 2026 audit. Each has a test that failed before the fix.
+
+- A recovery envelope dated far ahead no longer wins (H-09). Storage with
+  no key could strip an envelope of its tags and date it at the end of
+  time, so publishing held the real code back and later codes and a
+  "turned off" never reached the other devices. No date past 30 days ahead
+  is believed (`RECOVERY_AHEAD_SECS`), a newer stored envelope is kept only
+  when tagged (`RecoveryEnvelope::date_is_believable`), at join too, and a
+  "turned off" marker is dated at most half a day ahead
+  (`silentsilo_sync::recovery_off_date`).
+- A record at exactly `LAMPORT_CEILING` is held back like one above it, and
+  the clock no longer follows it: before, it sat on the last number and
+  refused every later change.
+- A purge record naming the root folder is skipped at replay. An empty silo
+  used to lose its root.
+- S3 `get_prefix` reads the body until it has the prefix and stops, so a
+  server that ignores the range no longer streams a whole blob into memory.
+- SFTP `delete` also removes the copies an overwrite set aside and failed to
+  remove (`<name>.<32 hex>.old`), so a listing cannot bring back a key just
+  revoked. Blobs and records are written once and are skipped.
+- The activity log queue is created 0700 with files 0600 on Unix.
+- Reading the activity log, two copies of one segment are settled by their
+  tag (tagged, then untagged, then forged), so a forged one on the first
+  copy no longer hides the real one. An untagged segment kept on this
+  computer after its device's first tagged one is asked of the copies
+  again.
+- The inbox refuses a high-`s` signature. Every sender has written low `s`
+  since the inbox came (1.2).
+- A passkey origin is read only as a browser writes it: userinfo, a path,
+  query, fragment, backslash, whitespace or a bad port is refused. A
+  relying party id is compared without case and stored lowercase.
+- On macOS a Touch ID point changed outside the device is reported even when
+  a security key is registered too; it used to fall through to the key and
+  open the silo with the tampering unnoticed.
+- The extraction tool calls `harden_process` and writes
+  `_passwords/passwords.csv`, `_passwords/entries.json` and the activity log
+  0600 in 0700 folders on Unix.
 
 ### Compatibility
 
@@ -57,6 +107,12 @@ version changed.
   are updated.
 - The rich fixture carries a v2 Touch ID key and a log moved to X-Wing; the
   committed fixtures read as before.
+- Every reader since 1.10.1 opens a `.silopwd` sealed at 256 MiB, since the
+  parameters are in its header (`silopwd_on_old_clients.rs`). An earlier
+  release reads the password as typed, so it opens an export from 1.13 only
+  when the password is typed already in NFC, which is what keyboards write.
+- The recovery envelope, the inbox and the passkey records keep their
+  fields. An older release reads envelopes written by this one as before.
 
 ## [1.12.0] - unlock password
 

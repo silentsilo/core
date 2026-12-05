@@ -31,5 +31,6 @@ jni = { version = "0.22", default-features = false }
 [dev-dependencies]
 silentsilo-testkit = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true }
+# A local server for the tests that need one misbehaving.
+tokio = { workspace = true, features = ["net", "io-util"] }
 uuid = { workspace = true }

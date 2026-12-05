@@ -603,14 +603,23 @@ impl S3Client {
             Err(e) => return Err(S3Error::from_sdk("download", e)),
         };
 
-        let bytes = output
-            .body
-            .collect()
-            .await
-            .map_err(|e| S3Error::Transport(e.to_string()))?;
-        let mut bytes = bytes.to_vec();
-        bytes.truncate(len as usize);
-        Ok(bytes)
+        // Read until the prefix is in hand, never the whole body: a server
+        // that ignores the range sends all of it, whatever its size.
+        let want = usize::try_from(len).unwrap_or(usize::MAX);
+        let mut body = output.body;
+        let mut out = Vec::new();
+        while out.len() < want {
+            match body
+                .try_next()
+                .await
+                .map_err(|e| S3Error::Transport(e.to_string()))?
+            {
+                Some(chunk) => out.extend_from_slice(&chunk),
+                None => break,
+            }
+        }
+        out.truncate(want);
+        Ok(out)
     }
 
     /// `Ok(None)` when the object simply isn't there, which is an expected
@@ -809,6 +818,58 @@ fn encode_copy_source(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that ignores the range and sends 256 MiB. The prefix asked
+    /// for is four bytes: collecting the whole body first kept everything
+    /// the server sent in memory before cutting it down.
+    #[tokio::test]
+    async fn a_prefix_stops_reading_when_the_server_ignores_the_range() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const TOTAL: u64 = 256 << 20;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let sent = Arc::new(AtomicU64::new(0));
+        let counter = sent.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = socket.read(&mut buf).await;
+            let head = format!(
+                "HTTP/1.1 200 OK
+Content-Length: {TOTAL}
+Content-Type: application/octet-stream
+ETag: \"x\"
+
+"
+            );
+            if socket.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk = vec![0x41u8; 64 << 10];
+            while counter.load(Ordering::SeqCst) < TOTAL {
+                if socket.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                counter.fetch_add(chunk.len() as u64, Ordering::SeqCst);
+            }
+        });
+
+        let client = S3Client::new(S3Config {
+            endpoint: format!("http://127.0.0.1:{port}"),
+            prefix: String::new(),
+            ..config()
+        })
+        .unwrap();
+        let got = client.get_prefix("vault.json", 4).await.unwrap();
+        assert_eq!(got, b"AAAA");
+        // Give the server time to notice the closed connection.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let sent = sent.load(Ordering::SeqCst);
+        assert!(sent < 64 << 20, "the whole body was read: {sent} bytes");
+    }
 
     #[test]
     fn a_copy_source_is_percent_encoded_but_keeps_its_slashes() {

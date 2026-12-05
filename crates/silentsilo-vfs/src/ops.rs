@@ -1595,6 +1595,21 @@ impl<'a> Vfs<'a> {
         Ok(out)
     }
 
+    /// One password entry by id, as stored, or `None`. For a check on one
+    /// entry, without opening every other.
+    pub fn get_password(&self, id: Uuid) -> CoreResult<Option<String>> {
+        let stored: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT data FROM passwords WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| CoreError::Database(e.to_string()))?;
+        stored.map(|sealed| self.unseal_entry(&sealed)).transpose()
+    }
+
     /// Creates or replaces one entry. `data` is the whole entry as JSON,
     /// sealed with the vault key before it reaches the database: the
     /// working copy of `vault.db` is plaintext on disk while unlocked,
@@ -2736,6 +2751,27 @@ mod tests {
             vfs.create_folder(root, "Photos"),
             Err(CoreError::NameConflict(_))
         ));
+    }
+
+    #[test]
+    fn one_entry_is_read_by_its_id() {
+        let (_dir, session) = new_session();
+        let vfs = Vfs::new(&session);
+        let (id, other) = (Uuid::new_v4(), Uuid::new_v4());
+        vfs.upsert_password(id, r#"{"id":"a","title":"first"}"#)
+            .unwrap();
+        vfs.upsert_password(other, r#"{"id":"b"}"#).unwrap();
+        assert_eq!(
+            vfs.get_password(id).unwrap().as_deref(),
+            Some(r#"{"id":"a","title":"first"}"#)
+        );
+        assert_eq!(vfs.get_password(Uuid::new_v4()).unwrap(), None);
+        vfs.delete_password(id).unwrap();
+        assert_eq!(
+            vfs.get_password(id).unwrap(),
+            None,
+            "the trash is not the list"
+        );
     }
 
     #[test]

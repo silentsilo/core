@@ -34,7 +34,7 @@ pub use error::SyncError;
 pub use key_sync::{
     KeyReconcile, PASSWORD_MARKER_ID, RECOVERY_MARKER_ID, REVOKED_PREFIX, RevocationMarks,
     is_key_revoked, mark_password_removed, mark_recovery_disabled, plausible_credential_id,
-    reconcile_key_envelopes, reconcile_key_envelopes_with, revocation_marks,
+    reconcile_key_envelopes, reconcile_key_envelopes_with, recovery_off_date, revocation_marks,
     revocation_marks_proven, revoked_at,
 };
 pub mod unlock_password;
@@ -259,7 +259,7 @@ pub async fn fetch_missing_ops_reporting(
                     Ok(record) if op_key(&record) != entry.key => out.misplaced.push(entry.key),
                     // Held back like an unreadable one: applied, it would
                     // stop this device's clock.
-                    Ok(record) if record.lamport > silentsilo_vfs::LAMPORT_CEILING => unreadable(
+                    Ok(record) if record.lamport >= silentsilo_vfs::LAMPORT_CEILING => unreadable(
                         entry.key,
                         "its change number is beyond any a silo reaches".into(),
                         true,
@@ -2945,14 +2945,13 @@ pub async fn ensure_recovery_envelope(
         if held == bytes {
             return Ok(false);
         }
-        // Newer is kept, unless it carries the tag a 1.10.0 client stamps
-        // and that tag fails under this vault key: a code made under a key a
-        // rotation retired, which the code written down now does not match.
-        // An envelope with no such tag may come from an older client and is
-        // left alone.
+        // Newer is kept only when its date can be believed: tagged under
+        // this vault key, or under the content KEK by a release before
+        // 1.10.0, and not dated past the limit. One with no tag, or dated at
+        // the end of time, is what a storage writer with no key can make,
+        // and keeping it would hold the real code back for good.
         if serde_json::from_slice::<RecoveryEnvelope>(&held).is_ok_and(|stored| {
-            stored.created_at > envelope.created_at
-                && (stored.auth_dek.is_none() || stored.is_authentic_now(kek, dek))
+            stored.created_at > envelope.created_at && stored.date_is_believable(kek, dek)
         }) {
             return Ok(false);
         }
@@ -3027,6 +3026,12 @@ pub async fn settle_recovery_envelope(
 ) -> RecoverySettlement {
     let mut settlement = RecoverySettlement::default();
     let mut recovery = silentsilo_vault::load_recovery_envelope(vault_root).ok();
+    // No envelope dated further ahead than this is adopted, tagged or not.
+    let date_limit = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        .saturating_add(silentsilo_vault::RECOVERY_AHEAD_SECS);
 
     let mut disabled_at: Option<i64> = None;
     for (store, _) in targets {
@@ -3056,6 +3061,7 @@ pub async fn settle_recovery_envelope(
         for (store, _) in targets {
             if let Ok(Some(found)) = fetch_recovery_envelope(*store).await
                 && found.is_authentic(kek)
+                && found.created_at <= date_limit
                 && disabled_at.is_none_or(|off| found.created_at > off)
                 && tagged
                     .as_ref()
@@ -3087,6 +3093,12 @@ pub async fn settle_recovery_envelope(
                     .is_none_or(|n| found.created_at > n.created_at)
                 && disabled_at.is_none_or(|off| found.created_at > off)
             {
+                // Dated past the limit: adopted, the next code made here
+                // would be dated after it and stuck there.
+                if found.created_at > date_limit {
+                    settlement.refused_unauthenticated = true;
+                    continue;
+                }
                 if (require_tag && !found.is_authentic(kek))
                     || (require_current && !found.is_authentic_now(kek, dek))
                 {

@@ -133,6 +133,12 @@ pub fn verify_signature(
     let key = VerifyingKey::from(parse_point(sender_public)?);
     let signature = Signature::from_slice(signature)
         .map_err(|_| CryptoError::InvalidHeader("not a P-256 signature".into()))?;
+    // Low `s` only, as every sender has written since the inbox came (core
+    // 1.2): the same signature with `s` flipped also verifies, and a second
+    // valid form of one item is nothing a sender makes.
+    if signature.normalize_s() != signature {
+        return Err(CryptoError::DecryptionFailed);
+    }
     key.verify(message, &signature)
         .map_err(|_| CryptoError::DecryptionFailed)
 }
@@ -395,6 +401,23 @@ mod tests {
             verify_signature(&EcSecret::generate().public_key(), b"message", &signature).is_err()
         );
         assert!(verify_signature(&sender.public_key(), b"message", &[0u8; 10]).is_err());
+    }
+
+    #[test]
+    fn the_high_s_twin_of_a_valid_signature_is_refused() {
+        // Both forms verify under plain ECDSA; a sender only ever writes the
+        // low one (`sign`, `signature_from_der`).
+        let sender = EcSecret::generate();
+        let raw = sender.sign(b"message");
+        let signature = Signature::from_slice(&raw).unwrap();
+        let high = Signature::from_scalars(signature.r().to_bytes(), (-*signature.s()).to_bytes())
+            .unwrap();
+        assert_ne!(high, signature);
+        verify_signature(&sender.public_key(), b"message", &raw).unwrap();
+        assert!(
+            verify_signature(&sender.public_key(), b"message", &high.to_bytes()).is_err(),
+            "the high-s form was accepted"
+        );
     }
 
     #[test]

@@ -349,9 +349,18 @@ pub async fn recovery_join_provision(
     }
     // Checked before it is kept: one whose tags fail was not made on this
     // silo's current key, whatever opened it. One with none is what releases
-    // before 1.10.0 wrote, which the passes after this one settle.
+    // before 1.6.0 wrote, which the passes after this one settle. None dated
+    // past the limit: the next code made here would be dated after it.
+    let date_limit = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        .saturating_add(silentsilo_vault::RECOVERY_AHEAD_SECS);
     if let Some(envelope) = &join.envelope
-        && (envelope.auth_dek.is_none() || envelope.is_authentic_now(&kek, &join.dek))
+        && envelope.created_at <= date_limit
+        && (envelope.is_authentic_now(&kek, &join.dek)
+            || (envelope.auth_dek.is_none()
+                && (envelope.auth.is_none() || envelope.is_authentic(&kek))))
     {
         save_recovery_envelope(&root, envelope).map_err(|e| e.to_string())?;
     }

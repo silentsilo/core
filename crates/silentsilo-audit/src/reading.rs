@@ -19,6 +19,9 @@ pub struct LogEntry {
     pub device: Uuid,
     /// The code's name, as this build knows it.
     pub what: String,
+    /// From a segment nothing proves this silo wrote (`unproven_segments`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unproven: bool,
     #[serde(flatten)]
     pub event: Event,
 }
@@ -282,20 +285,29 @@ pub fn read_log_with(
             .missing
             .retain(|seq| refused_segments.binary_search(seq).is_err());
         let mut events = Vec::new();
+        // Beside `events`: whether each came from an unproven segment.
+        let mut unproven_events = Vec::new();
         let mut seen = HashSet::new();
-        let pending: Vec<Option<Event>> = unsent
+        // Records not sealed yet are this computer's own.
+        let pending: Vec<(Option<Event>, bool)> = unsent
             .iter()
             .filter(|(d, _)| *d == device)
-            .map(|(_, record)| open_with(keys, device, record))
+            .map(|(_, record)| (open_with(keys, device, record), false))
             .collect();
-        let held = segments
-            .iter()
-            .flat_map(|s| opened.segments[&(s.device, s.seq)].1.iter().cloned());
-        for event in held.chain(pending) {
+        let held = segments.iter().flat_map(|s| {
+            let unproven = unproven_segments.binary_search(&s.seq).is_ok();
+            opened.segments[&(s.device, s.seq)]
+                .1
+                .iter()
+                .cloned()
+                .map(move |event| (event, unproven))
+        });
+        for (event, unproven) in held.chain(pending) {
             match event {
                 Some(event) => {
                     if seen.insert(event.i) {
                         events.push(event);
+                        unproven_events.push(unproven);
                     }
                 }
                 None => read.unreadable += 1,
@@ -315,12 +327,17 @@ pub fn read_log_with(
             unproven_segments,
             refused_segments,
         });
-        read.entries
-            .extend(events.into_iter().map(|event| LogEntry {
-                device,
-                what: describe(event.c),
-                event,
-            }));
+        read.entries.extend(
+            events
+                .into_iter()
+                .zip(unproven_events)
+                .map(|(event, unproven)| LogEntry {
+                    device,
+                    what: describe(event.c),
+                    unproven,
+                    event,
+                }),
+        );
     }
     read.entries
         .sort_by_key(|e| std::cmp::Reverse((e.event.t, e.event.i)));
@@ -371,8 +388,9 @@ fn cell(value: &str) -> String {
 /// The log as CSV, one event per row. `names` are what each device is
 /// called, where the caller knows.
 pub fn to_csv(entries: &[LogEntry], names: &HashMap<Uuid, String>) -> String {
-    let mut out =
-        String::from("time_utc,device,device_name,event,code,count,object,label,details,number\n");
+    let mut out = String::from(
+        "time_utc,device,device_name,event,code,count,object,label,details,number,unproven\n",
+    );
     for entry in entries {
         let e = &entry.event;
         let details = if e.x.is_empty() {
@@ -391,6 +409,7 @@ pub fn to_csv(entries: &[LogEntry], names: &HashMap<Uuid, String>) -> String {
             e.l.clone().unwrap_or_default(),
             details,
             e.i.to_string(),
+            if entry.unproven { "yes" } else { "" }.to_string(),
         ];
         out.push_str(&row.iter().map(|v| cell(v)).collect::<Vec<_>>().join(","));
         out.push('\n');
@@ -402,13 +421,16 @@ pub fn to_csv(entries: &[LogEntry], names: &HashMap<Uuid, String>) -> String {
 pub fn to_jsonl(entries: &[LogEntry], names: &HashMap<Uuid, String>) -> String {
     let mut out = String::new();
     for entry in entries {
-        let line = serde_json::json!({
+        let mut line = serde_json::json!({
             "time_utc": utc(entry.event.t),
             "device": entry.device,
             "device_name": names.get(&entry.device),
             "event": entry.what,
             "record": entry.event,
         });
+        if entry.unproven {
+            line["unproven"] = true.into();
+        }
         out.push_str(&line.to_string());
         out.push('\n');
     }
@@ -590,6 +612,35 @@ mod tests {
         let read = read_log(old, &[], &one(&keys), &tags());
         assert_eq!(read.devices[0].unproven_segments, vec![0, 1]);
         assert_eq!(read.devices[0].events, 2);
+    }
+
+    #[test]
+    fn events_nothing_proves_are_marked_in_the_list_and_the_exports() {
+        let keys = KeyPair::generate();
+        let (proven, planted) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut all = chained(&keys, proven, 2, 0);
+        // Storage made up a device that never tags.
+        all.extend(chained(&keys, planted, 1, u64::MAX));
+        let read = read_log(all, &[], &one(&keys), &tags());
+        for entry in &read.entries {
+            assert_eq!(entry.unproven, entry.device == planted, "{entry:?}");
+        }
+
+        let csv = to_csv(&read.entries, &HashMap::new());
+        let mut lines = csv.lines();
+        assert!(lines.next().unwrap().ends_with(",number,unproven"));
+        for line in lines {
+            assert_eq!(
+                line.ends_with(",yes"),
+                line.contains(&planted.to_string()),
+                "{line}"
+            );
+        }
+        for line in to_jsonl(&read.entries, &HashMap::new()).lines() {
+            let line: serde_json::Value = serde_json::from_str(line).unwrap();
+            let from_planted = line["device"] == planted.to_string();
+            assert_eq!(line.get("unproven").is_some(), from_planted, "{line}");
+        }
     }
 
     #[test]

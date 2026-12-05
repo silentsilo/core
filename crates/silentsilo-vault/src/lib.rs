@@ -76,8 +76,8 @@ pub use protected::{
 #[cfg(feature = "fixture-support")]
 pub use recovery::seal_under_code_for_fixtures;
 pub use recovery::{
-    RecoveryEnvelope, clear_recovery_envelope, create_recovery_envelope, has_recovery_code,
-    load_recovery_envelope, save_recovery_envelope, unwrap_with_code,
+    RECOVERY_AHEAD_SECS, RecoveryEnvelope, clear_recovery_envelope, create_recovery_envelope,
+    has_recovery_code, load_recovery_envelope, save_recovery_envelope, unwrap_with_code,
 };
 pub use registry::{
     SiloEntry, SiloMarker, SiloRegistry, available_path, folder_name_for, load_registry,

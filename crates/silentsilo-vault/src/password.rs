@@ -218,7 +218,7 @@ fn check_version(envelope: &PasswordEnvelope) -> Result<(), VaultError> {
 /// The password as the KDF sees it: NFC, so the same password typed on a
 /// Mac (which tends to NFD) and on Windows derives the same key. Nothing is
 /// trimmed: a space is part of what was typed.
-fn normalized(password: &str) -> zeroize::Zeroizing<String> {
+pub(crate) fn normalized(password: &str) -> zeroize::Zeroizing<String> {
     // Sized up front: a String that grows leaves its old buffers unwiped.
     // NFC expands a character to at most three.
     let mut out = zeroize::Zeroizing::new(String::with_capacity(password.len() * 3));

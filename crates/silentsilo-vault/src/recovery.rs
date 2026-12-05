@@ -30,6 +30,19 @@ const AUTH_DEK_CONTEXT: &str = "silentsilo recovery envelope auth v2";
 /// of guessing.
 pub const RECOVERY_ENVELOPE_VERSION: u32 = 1;
 
+/// How far ahead of this device's clock an envelope's date is believed, and
+/// the furthest a new code is dated. The newer of two codes wins on every
+/// device, so a date storage put at the end of time would make every later
+/// code look older, and a code dated after it would be stuck there too.
+pub const RECOVERY_AHEAD_SECS: i64 = 30 * 86_400;
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// 20 bytes = 160 bits, which reads as 32 characters in Base32. Longer
 /// would not be meaningfully safer and this already has to be copied by
 /// hand onto paper.
@@ -128,8 +141,10 @@ impl RecoveryEnvelope {
     /// Dates a new envelope at `earliest` or later and stamps it again. A
     /// code made on a device whose clock is behind the one that made the
     /// last code, or turned it off, must still be the newer one, and the
-    /// date is inside both tags.
+    /// date is inside both tags. Never past [`RECOVERY_AHEAD_SECS`] from
+    /// now, whatever `earliest` says: a date read from storage is not proof.
     pub fn date_after(&mut self, earliest: i64, kek: &ContentKek, dek: &MasterDek) {
+        let earliest = earliest.min(unix_now().saturating_add(RECOVERY_AHEAD_SECS));
         if self.created_at < earliest {
             self.created_at = earliest;
             self.authenticate(kek, dek);
@@ -154,6 +169,17 @@ impl RecoveryEnvelope {
     /// nothing tells a 1.5.0 envelope apart from one an attacker stripped.
     /// Callers decide what to do with that; see
     /// `silentsilo_sync::settle_recovery_envelope`.
+    /// Whether this envelope, read from storage, may be believed about its
+    /// date: dated no further ahead than [`RECOVERY_AHEAD_SECS`], and tagged
+    /// under the current vault key, or, from a release before 1.10.0 that
+    /// wrote only the first tag, under the content KEK. One with no tag at
+    /// all proves nothing about its date.
+    pub fn date_is_believable(&self, kek: &ContentKek, dek: &MasterDek) -> bool {
+        self.created_at <= unix_now().saturating_add(RECOVERY_AHEAD_SECS)
+            && (self.is_authentic_now(kek, dek)
+                || (self.auth_dek.is_none() && self.is_authentic(kek)))
+    }
+
     pub fn is_authentic(&self, kek: &ContentKek) -> bool {
         let Some(stored) = self.auth.as_deref() else {
             return false;
@@ -337,6 +363,43 @@ mod tests {
         assert!(envelope.is_authentic_now(&kek, &dek));
         envelope.date_after(later - 10, &kek, &dek);
         assert_eq!(envelope.created_at, later, "never moved back");
+    }
+
+    /// The attack behind the limit: storage dates an envelope at the end of
+    /// time, and a code made after it would be dated there too.
+    #[test]
+    fn a_new_code_is_never_dated_past_the_limit() {
+        let (dek, kek) = (generate_dek(), kek());
+        let (_, mut envelope) = create_recovery_envelope(&dek, &kek).unwrap();
+        envelope.date_after(i64::MAX, &kek, &dek);
+        let limit = unix_now() + RECOVERY_AHEAD_SECS;
+        assert!(envelope.created_at <= limit, "{}", envelope.created_at);
+        assert!(envelope.created_at > limit - 60, "dated as late as allowed");
+        assert!(envelope.is_authentic_now(&kek, &dek));
+        assert!(envelope.date_is_believable(&kek, &dek));
+    }
+
+    #[test]
+    fn only_a_tagged_envelope_within_the_limit_is_believed_about_its_date() {
+        let (dek, kek) = (generate_dek(), kek());
+        let (_, mut envelope) = create_recovery_envelope(&dek, &kek).unwrap();
+        assert!(envelope.date_is_believable(&kek, &dek));
+
+        // Tagged under the KEK alone, as 1.6 to 1.9 wrote: believed.
+        let mut kek_only = envelope.clone();
+        kek_only.auth_dek = None;
+        assert!(kek_only.date_is_believable(&kek, &dek));
+        // No tag at all, or a tag from another silo: not.
+        let mut untagged = envelope.clone();
+        untagged.auth = None;
+        untagged.auth_dek = None;
+        assert!(!untagged.date_is_believable(&kek, &dek));
+        assert!(!envelope.date_is_believable(&generate_content_kek(), &generate_dek()));
+        // Tagged, but dated past the limit, as only a KEK holder could make.
+        envelope.created_at = unix_now() + RECOVERY_AHEAD_SECS + 3600;
+        envelope.authenticate(&kek, &dek);
+        assert!(envelope.is_authentic_now(&kek, &dek));
+        assert!(!envelope.date_is_believable(&kek, &dek));
     }
 
     #[test]

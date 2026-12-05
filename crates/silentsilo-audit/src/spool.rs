@@ -266,11 +266,42 @@ pub fn move_silo_log_to_hybrid(
     Ok(Some((policy, key)))
 }
 
+/// A directory of the queue: created if missing, and on Unix closed to
+/// every other local user. Narrowed on every open, so a queue an earlier
+/// release left at 0755 is closed too. Shut, it also keeps another user
+/// from holding the lock, which on an organisation's silo blocked every
+/// audited action.
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Options for a file of the queue: readable by its owner alone on Unix.
+fn private_file() -> OpenOptions {
+    #[allow(unused_mut)]
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
 /// Writes `bytes` to `path` whole or not at all.
 fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     {
-        let mut file = File::create(&tmp)?;
+        let mut file = private_file()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
@@ -345,7 +376,7 @@ fn try_lock(file: &File) -> Result<(), fs::TryLockError> {
 
 /// Takes the spool's lock, waiting up to [`LOCK_WAIT`] for another holder.
 fn take_lock(dir: &Path) -> Result<File, SpoolError> {
-    let file = OpenOptions::new()
+    let file = private_file()
         .create(true)
         .truncate(false)
         .write(true)
@@ -375,7 +406,8 @@ impl Spool {
         unchecked: Unchecked,
     ) -> Result<Self, SpoolError> {
         let dir = silo_root.join(QUEUE_DIR);
-        fs::create_dir_all(dir.join("outbox"))?;
+        private_dir(&dir)?;
+        private_dir(&dir.join("outbox"))?;
         let lock = take_lock(&dir)?;
         let mut state: State = match fs::read(dir.join("state.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(AuditError::from)?,
@@ -620,7 +652,7 @@ impl Spool {
             return Ok(());
         }
         let dir = self.dir.join(PREVIOUS_DIR);
-        fs::create_dir_all(&dir)?;
+        private_dir(&dir)?;
         write_whole(&dir.join(format!("{}.json", old.key_id)), &bytes)?;
         Ok(())
     }
@@ -709,7 +741,7 @@ impl Spool {
         frame.extend_from_slice(&event.i.to_be_bytes());
         frame.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
         frame.extend_from_slice(&sealed);
-        let mut file = OpenOptions::new()
+        let mut file = private_file()
             .create(true)
             .append(true)
             .open(self.dir.join("pending"))?;
@@ -889,6 +921,45 @@ mod tests {
         let on = AuditPolicy::new(true, &keys.id(), None, Scope::Silo, 1);
         open(root, device).apply_policy(&on, &key, 10).unwrap();
         keys
+    }
+
+    /// The queue holds the log's events before they are sealed into a
+    /// segment, and its lock: no other local user may read it or hold the
+    /// lock. A queue an earlier release left open is closed on the next open.
+    #[cfg(unix)]
+    #[test]
+    fn the_queue_is_closed_to_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let device = Uuid::new_v4();
+        let queue = dir.path().join(QUEUE_DIR);
+
+        // As 1.12 left it, under a default umask.
+        fs::create_dir_all(queue.join("outbox")).unwrap();
+        fs::set_permissions(&queue, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(queue.join("outbox"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let keys = pinned(dir.path(), device);
+        let mut spool = open(dir.path(), device);
+        spool.record(Event::new(codes::UNLOCKED, 1)).unwrap();
+        spool.close(2).unwrap().unwrap();
+        drop(spool);
+        let _ = keys;
+
+        assert_eq!(mode(&queue), 0o700, "the queue");
+        assert_eq!(mode(&queue.join("outbox")), 0o700, "the outbox");
+        for file in ["lock", "state.json", "key.json", "policy.json"] {
+            assert_eq!(mode(&queue.join(file)), 0o600, "{file}");
+        }
+        for entry in fs::read_dir(queue.join("outbox")).unwrap() {
+            let path = entry.unwrap().path();
+            assert_eq!(mode(&path), 0o600, "{}", path.display());
+        }
+        let mut spool = open(dir.path(), device);
+        spool.record(Event::new(codes::LOCKED, 3)).unwrap();
+        drop(spool);
+        assert_eq!(mode(&queue.join("pending")), 0o600, "pending");
     }
 
     /// A personal log as 1.9 to 1.12 left it: pinned to a classic key.

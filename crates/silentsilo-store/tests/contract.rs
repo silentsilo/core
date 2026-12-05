@@ -205,6 +205,39 @@ async fn sftp_puts_back_an_object_an_overwrite_left_set_aside() {
 }
 
 #[tokio::test]
+async fn sftp_deleting_a_key_takes_its_set_aside_copies_with_it() {
+    // An overwrite moved the old object aside and could not remove it after.
+    // Deleting the key later, a revoked key envelope for one, left the copy,
+    // and the next listing put it back under the key.
+    let Some(store) = sftp_store().await else {
+        return;
+    };
+    let prefix = format!("keys-{}/", uuid::Uuid::new_v4().simple());
+    let key = format!("{prefix}aa11.env");
+    store.put(&key, b"current".to_vec()).await.unwrap();
+    let aside = format!("{key}.{}.old", uuid::Uuid::new_v4().simple());
+    store.put(&aside, b"overwritten".to_vec()).await.unwrap();
+    // Another key's copy in the same folder stays.
+    let other = format!("{prefix}bb22.env.{}.old", uuid::Uuid::new_v4().simple());
+    store.put(&other, b"another".to_vec()).await.unwrap();
+
+    store.delete(&key).await.unwrap();
+    let listed: Vec<String> = store
+        .list(&prefix)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|o| o.key)
+        .collect();
+    assert_eq!(
+        listed,
+        vec![format!("{prefix}bb22.env")],
+        "the deleted key came back from its set-aside copy"
+    );
+    store.delete(&format!("{prefix}bb22.env")).await.unwrap();
+}
+
+#[tokio::test]
 async fn sftp_refuses_a_server_whose_key_is_not_the_pinned_one() {
     // The unit tests cover refusing to build a store with no fingerprint.
     // This covers the case that actually protects the user: a real server,

@@ -1263,6 +1263,34 @@ async fn an_old_snapshot_copied_under_a_higher_name_is_not_believed() {
     );
 }
 
+/// A record numbered at the ceiling would leave the clock on its last value,
+/// so no later change could be made: held back like one above it. One
+/// number lower is an ordinary record.
+#[tokio::test]
+async fn a_record_at_the_lamport_ceiling_is_held_back() {
+    let (_dir, store) = store();
+    let dek = generate_dek();
+    let device = Uuid::new_v4();
+    let top = record(silentsilo_vfs::LAMPORT_CEILING, device);
+    let below = record(silentsilo_vfs::LAMPORT_CEILING - 1, device);
+    push_ops(&store, &dek, &[top.clone(), below.clone()])
+        .await
+        .unwrap();
+
+    let got = silentsilo_sync::fetch_missing_ops(&store, &dek, &Default::default(), 0)
+        .await
+        .unwrap();
+    let applied: Vec<Uuid> = got.records.iter().map(|r| r.op_id).collect();
+    assert_eq!(
+        applied,
+        vec![below.op_id],
+        "only the record below the ceiling"
+    );
+    assert_eq!(got.unreadable.len(), 1);
+    assert_eq!(got.unreadable[0].op_id, Some(top.op_id));
+    assert!(got.unreadable[0].holds_back);
+}
+
 #[tokio::test]
 async fn a_record_copied_under_another_name_is_skipped_not_replayed() {
     let (_dir, store) = store();

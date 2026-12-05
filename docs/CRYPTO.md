@@ -306,7 +306,7 @@ layout is in `FORMATS.md`, "The inbox".
 | Inbox key | P-256, one or more per silo, secret sealed under the content KEK |
 | Item key | HKDF-SHA256 of ECDH(ephemeral, inbox key), salt `silentsilo-inbox-v1:{vault_uuid}`, info `silentsilo inbox item key v1` |
 | Item seal | AES-256-GCM, 96-bit random nonce, the item header as AAD |
-| Sender signature | ECDSA P-256 over SHA-256, raw `r` then `s`, low `s`, over the header and the sealed bytes |
+| Sender signature | ECDSA P-256 over SHA-256, raw `r` then `s`, low `s`, over the header and the sealed bytes. From core 1.13 a high `s` is refused too: every sender has written low `s` since the inbox came (1.2) |
 | Content | An ordinary `.sslo` blob under a fresh content key carried inside the seal |
 
 The sender's signing key is not gated on a biometric, because it has to sign
@@ -348,7 +348,7 @@ the silo folder from pinning a key of their own there.
 
 | Who | Can | Cannot |
 |-----|-----|--------|
-| Anyone with write access to storage | Delete segments, the newest leaving no hole; put back an old copy of the policy | Add, change or move a segment without it being named; write a policy that opens |
+| Anyone with write access to storage | Delete segments: the newest leave no hole, and the oldest look like a retention; put back an old copy of the policy | Add, change or move a segment without it being named; hide a real segment behind its own on another copy (from core 1.13 the tagged one wins); write a policy that opens |
 | A former member, after a rotation, with storage access | Seal a policy, which devices that hold a tagged one ignore; tag segments under any device's name; read a personal log | Tag a policy; read an organisation's log without one of its keys |
 | A current member | Tag segments under another device's name; tag a policy, which an organisation's devices do not follow to another key | Read an organisation's log without one of its keys |
 | Whoever can write to the silo folder | Add records to this device's queue before they are sealed into a segment | Choose the key this device seals to |
@@ -511,6 +511,14 @@ whatever the provider does with the envelope.
 The generated code exists in readable form exactly once, when it is created.
 Nothing derived from it is kept except the envelope, so it cannot be shown
 again, and replacing it invalidates the previous one.
+
+The envelope's date decides which code wins, and storage can write any date
+into an envelope it strips of its tags. From core 1.13 a date more than 30
+days ahead is never believed, kept, adopted or used to date a new code, and
+an untagged envelope's date is never believed over a device's own (see
+`FORMATS.md`, "The recovery envelope"). Before, keyless storage could stick
+the code at the end of time, so later regenerations and a "turned off" no
+longer reached the other devices.
 
 
 ## Unlock password (`keys/unlock-password.json`, `unlock-password.env` in storage)
@@ -932,9 +940,10 @@ Everything that can open the vault is wiped when it goes out of scope:
   it out of swap, which a small locked-memory quota can refuse. Its own log
   is off, since a refused lock would log on every allocation.
 
-`harden_process`, which each app calls at startup, turns off core dumps on
-Linux, macOS and Android and marks the process not dumpable on Linux, so a
-crash while a silo is open does not write its keys to disk. The access tokens
+`harden_process`, which each app and the extraction tool call at startup,
+turns off core dumps on Linux, macOS and Android and marks the process not
+dumpable on Linux, so a crash while a silo is open does not write its keys
+to disk. The access tokens
 of cloud targets are dropped when the silos lock, unless a transfer still
 holds one.
 

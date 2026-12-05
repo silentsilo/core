@@ -631,10 +631,11 @@ pub fn next_lamport(conn: &Connection) -> CoreResult<u64> {
 /// Advances the local clock past everything seen from other devices, so the
 /// next local operation sorts after them. Without this a device that has
 /// been offline would keep emitting low Lamport values and its work would
-/// sort *before* changes it had already seen. Never past [`LAMPORT_CEILING`].
+/// sort *before* changes it had already seen. Never to [`LAMPORT_CEILING`]
+/// or past it: a clock sitting on the last number could make no change.
 pub fn observe_lamport(conn: &Connection, seen: u64) -> CoreResult<()> {
     let current = read_lamport(conn)?;
-    if seen > current && seen <= LAMPORT_CEILING {
+    if seen > current && seen < LAMPORT_CEILING {
         write_lamport(conn, seen)?;
     }
     Ok(())
@@ -3439,6 +3440,15 @@ fn apply_inner(conn: &Connection, record: &OpRecord) -> CoreResult<ApplyOutcome>
             // A purged file's conflict copies go with it. They come from its
             // edits, and a device that received those edits after the purge
             // never made them.
+            // The root is never purged: it is never in the trash, so only a
+            // record written to break the silo names it, as for a rename.
+            let root = root_folder(conn)?;
+            let kept_folders: Vec<Uuid> = folder_ids
+                .iter()
+                .copied()
+                .filter(|id| *id != root)
+                .collect();
+            let folder_ids = &kept_folders;
             let mut file_ids: Vec<Uuid> = file_ids.clone();
             let mut copies: Vec<Uuid> = Vec::new();
             for id in &file_ids {
@@ -3561,7 +3571,6 @@ fn apply_inner(conn: &Connection, record: &OpRecord) -> CoreResult<ApplyOutcome>
                         .is_some_and(|folder| folder_ids.contains(&folder))
                 })
                 .collect();
-            let root = root_folder(conn)?;
             for id in &top_folders {
                 rescue_entry(conn, *id, true, root, at)?;
             }
@@ -4601,7 +4610,13 @@ pub(crate) mod tests {
         let before = next_lamport(conn).unwrap();
         observe_lamport(conn, u64::MAX).unwrap();
         assert_eq!(next_lamport(conn).unwrap(), before + 1);
+        // A record carrying the ceiling itself is not followed either: the
+        // clock would sit on the last number and every later change fail.
         observe_lamport(conn, LAMPORT_CEILING).unwrap();
+        assert_eq!(next_lamport(conn).unwrap(), before + 2);
+        // One below it is followed, and leaves exactly one change.
+        observe_lamport(conn, LAMPORT_CEILING - 1).unwrap();
+        assert_eq!(next_lamport(conn).unwrap(), LAMPORT_CEILING);
         assert!(next_lamport(conn).is_err(), "nothing above the ceiling");
     }
 
@@ -6430,6 +6445,50 @@ pub(crate) mod tests {
         assert_eq!(
             d.snapshot(),
             vec!["folder / deleted=false", "folder /Phone deleted=false"]
+        );
+    }
+
+    /// The root has no parent and is never in the trash, so no client names
+    /// it in a purge; a record that does was written by a key holder to
+    /// break the silo: on an empty one the root went, and with it every
+    /// later lookup of the top of the silo. Skipped, like a rename of it.
+    #[test]
+    fn a_purge_naming_the_root_leaves_it() {
+        let empty = Device::new();
+        let root = empty.root();
+        let purge = || VaultOp::Purge {
+            folder_ids: vec![root],
+            file_ids: Vec::new(),
+        };
+        apply_op(empty.conn(), &empty.make(1, purge())).unwrap();
+        assert_eq!(empty.snapshot(), vec!["folder / deleted=false"]);
+        assert_eq!(root_folder(empty.conn()).unwrap(), root);
+
+        // With things in it: they stay, and what else the record names goes.
+        let full = Device::new();
+        let root = full.root();
+        let (folder, file, gone) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        apply_op(full.conn(), &full.make(1, new_folder(folder, root, "Docs"))).unwrap();
+        apply_op(full.conn(), &full.make(2, add_file(file, root, "a.txt"))).unwrap();
+        apply_op(full.conn(), &full.make(3, new_folder(gone, root, "Old"))).unwrap();
+        apply_op(
+            full.conn(),
+            &full.make(
+                4,
+                VaultOp::Purge {
+                    folder_ids: vec![root, gone],
+                    file_ids: Vec::new(),
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            full.snapshot(),
+            vec![
+                "folder / deleted=false",
+                "folder /Docs deleted=false",
+                "file /::a.txt deleted=false",
+            ]
         );
     }
 

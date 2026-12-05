@@ -179,10 +179,30 @@ fn is_domain(name: &str) -> bool {
         })
 }
 
-/// The host of an https origin, if it is a plain domain.
+/// The host of an https origin, if it is a plain domain. An origin is
+/// `https://host` with at most a numeric port, as a browser writes it:
+/// anything else (credentials before an `@`, a path, a query) is refused
+/// rather than cut at the first `/` or `:`, which read
+/// `https://site.example:443@other.example` as `site.example`.
 fn origin_host(origin: &str) -> Option<&str> {
     let rest = origin.strip_prefix("https://")?;
-    let host = rest.split(['/', ':']).next()?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if rest.bytes().any(|b| {
+        matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\')
+            || b.is_ascii_whitespace()
+            || b.is_ascii_control()
+    }) {
+        return None;
+    }
+    let host = match rest.split_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            host
+        }
+        None => rest,
+    };
     is_domain(host).then_some(host)
 }
 
@@ -311,12 +331,15 @@ pub fn register(
 ) -> Result<Registration, PasskeyError> {
     let options: CreationOptions =
         serde_json::from_str(options_json).map_err(|e| PasskeyError::Invalid(e.to_string()))?;
+    // A domain is the same whatever its case; kept lowercase, so a site
+    // that sends `Example.com` once does not get a second passkey.
     let rp_id = match options.rp.id {
         Some(id) if !id.is_empty() => id,
         _ => origin_host(caller.origin)
             .ok_or_else(|| PasskeyError::Invalid("no relying party id".into()))?
             .to_string(),
-    };
+    }
+    .to_ascii_lowercase();
     check_origin(caller.origin, &rp_id)?;
     if !options.params.is_empty()
         && !options
@@ -329,7 +352,7 @@ pub fn register(
     let user_handle = decode_b64(&options.user.id, "the user id")?;
     let held: Vec<&str> = existing
         .iter()
-        .filter(|r| r.rp_id == rp_id)
+        .filter(|r| r.rp_id.eq_ignore_ascii_case(&rp_id))
         .map(|r| r.credential_id.as_str())
         .collect();
     if options
@@ -405,9 +428,9 @@ pub fn request_rp_id(options_json: &str, origin: &str) -> Result<String, Passkey
     let options: RequestOptions =
         serde_json::from_str(options_json).map_err(|e| PasskeyError::Invalid(e.to_string()))?;
     match options.rp_id {
-        Some(id) if !id.is_empty() => Ok(id),
+        Some(id) if !id.is_empty() => Ok(id.to_ascii_lowercase()),
         _ => origin_host(origin)
-            .map(str::to_string)
+            .map(str::to_ascii_lowercase)
             .ok_or_else(|| PasskeyError::Invalid("no relying party id".into())),
     }
 }
@@ -430,7 +453,7 @@ pub fn usable_for<'a>(
         .collect();
     Ok(records
         .iter()
-        .filter(|r| r.version == PASSKEY_VERSION && r.rp_id == rp_id)
+        .filter(|r| r.version == PASSKEY_VERSION && r.rp_id.eq_ignore_ascii_case(&rp_id))
         .filter(|r| allowed.is_empty() || allowed.contains(&r.credential_id.as_str()))
         .collect())
 }
@@ -444,7 +467,7 @@ pub fn assert(
     let options: RequestOptions =
         serde_json::from_str(options_json).map_err(|e| PasskeyError::Invalid(e.to_string()))?;
     let rp_id = request_rp_id(options_json, caller.origin)?;
-    if rp_id != record.rp_id {
+    if !rp_id.eq_ignore_ascii_case(&record.rp_id) {
         return Err(PasskeyError::WrongOrigin {
             origin: caller.origin.to_string(),
             rp_id,
@@ -643,6 +666,83 @@ mod tests {
             usable_for(GET, "https://example.com", &[newer])
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    /// The audit's case: a host cut at the first `:` read the part before
+    /// an `@` as the site. A browser never writes credentials, a path or a
+    /// query into an origin, so any of them means it is not one.
+    #[test]
+    fn only_an_origin_as_a_browser_writes_it_is_read() {
+        for bad in [
+            "https://example.com:443@evil.net",
+            "https://user@example.com",
+            "https://example.com/path",
+            "https://example.com?q",
+            "https://example.com#frag",
+            "https://example.com:",
+            "https://example.com:44a3",
+            "https://example.com:123456",
+            "https://example.com\\evil.net",
+            "https://example.com\t",
+        ] {
+            assert_eq!(origin_host(bad), None, "{bad:?}");
+            assert!(check_origin(bad, "example.com").is_err(), "{bad:?}");
+        }
+        for (good, host) in [
+            ("https://example.com", "example.com"),
+            ("https://example.com/", "example.com"),
+            ("https://login.example.com:8443", "login.example.com"),
+        ] {
+            assert_eq!(origin_host(good), Some(host), "{good:?}");
+        }
+    }
+
+    /// A domain in another case is the same site: one passkey, offered and
+    /// signed with whatever case the site sends, and one saved before this
+    /// release in mixed case still answers.
+    #[test]
+    fn a_relying_party_in_another_case_is_the_same_site() {
+        let mixed = CREATE.replace(r#""id": "example.com""#, r#""id": "Example.COM""#);
+        let made = register(&mixed, &browser(), &[], 1).unwrap();
+        assert_eq!(made.record.rp_id, "example.com");
+        let reg: serde_json::Value = serde_json::from_str(&made.response_json).unwrap();
+        assert_eq!(
+            &b64(&reg["response"]["authenticatorData"])[..32],
+            &sha256(b"example.com")
+        );
+        let upper = GET.replace(r#""rpId": "example.com""#, r#""rpId": "EXAMPLE.com""#);
+        let offered = usable_for(
+            &upper,
+            "https://login.example.com",
+            std::slice::from_ref(&made.record),
+        )
+        .unwrap();
+        assert_eq!(offered.len(), 1);
+        assert!(assert(&made.record, &upper, &browser()).is_ok());
+
+        // Saved by an earlier release as the site sent it.
+        let mut before = made.record.clone();
+        before.rp_id = "Example.com".into();
+        let offered = usable_for(
+            GET,
+            "https://login.example.com",
+            std::slice::from_ref(&before),
+        )
+        .unwrap();
+        assert_eq!(offered.len(), 1);
+        assert!(assert(&before, GET, &browser()).is_ok());
+        // And it still keeps a second one from being made for the site.
+        let excluded = CREATE.replace(
+            r#""excludeCredentials": []"#,
+            &format!(
+                r#""excludeCredentials": [{{"type": "public-key", "id": "{}"}}]"#,
+                before.credential_id
+            ),
+        );
+        assert_eq!(
+            register(&excluded, &browser(), std::slice::from_ref(&before), 1).err(),
+            Some(PasskeyError::Excluded)
         );
     }
 

@@ -8,7 +8,7 @@
 //! does not check is not kept, and is removed from the cache if it is
 //! there, so the copies are asked for it again.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -88,7 +88,7 @@ pub async fn read_audit_log_within(
     limit: Duration,
 ) -> Result<LogRead, String> {
     let mut local = gather_local(state, silo, reader)?;
-    let held: HashSet<(Uuid, u64)> = local.segments.keys().copied().collect();
+    let held = settled(&local.segments, &local.tags);
     let silo_keys = matches!(reader, Reader::Silo).then_some(&local.kek);
     let reads: Vec<_> = host
         .targets(silo.id)
@@ -104,17 +104,58 @@ pub async fn read_audit_log_within(
                 local.keys.push((id, private));
             }
         }
+        // Two copies with the same number: the one that proves the most
+        // wins, so a forged one on the first copy cannot hide the real one.
         for segment in copy.segments {
-            local
-                .segments
-                .entry((segment.device, segment.seq))
-                .or_insert(segment);
+            match local.segments.entry((segment.device, segment.seq)) {
+                Entry::Vacant(slot) => {
+                    slot.insert(segment);
+                }
+                Entry::Occupied(mut slot) => {
+                    if rank(&segment, &local.tags) > rank(slot.get(), &local.tags) {
+                        slot.insert(segment);
+                    }
+                }
+            }
         }
         if !copy.complete {
             copies_unread.push(copy.label);
         }
     }
     finish(state, silo, local, copies_unread)
+}
+
+/// How much a segment's tag proves: tagged, then untagged, then forged.
+fn rank(segment: &Segment, tags: &SegmentKey) -> u8 {
+    match segment.proof(tags) {
+        Proof::Tagged => 2,
+        Proof::Untagged => 1,
+        Proof::Forged => 0,
+    }
+}
+
+/// The segments held here that the copies need not be asked for. Not an
+/// untagged one at or after its device's first tagged one: it is refused
+/// when read, and a copy may hold the real one.
+fn settled(segments: &BTreeMap<(Uuid, u64), Segment>, tags: &SegmentKey) -> HashSet<(Uuid, u64)> {
+    let proofs: Vec<((Uuid, u64), Proof)> = segments
+        .iter()
+        .map(|(id, segment)| (*id, segment.proof(tags)))
+        .collect();
+    // In order, so the first one seen is the lowest number.
+    let mut first_tagged: HashMap<Uuid, u64> = HashMap::new();
+    for ((device, seq), proof) in &proofs {
+        if *proof == Proof::Tagged {
+            first_tagged.entry(*device).or_insert(*seq);
+        }
+    }
+    proofs
+        .into_iter()
+        .filter(|((device, seq), proof)| {
+            *proof == Proof::Tagged || first_tagged.get(device).is_none_or(|first| seq < first)
+        })
+        .map(|(id, _)| id)
+        .collect()
 }
 
 fn gather_local(state: &AppState, silo: &SiloEntry, reader: &Reader) -> Result<Local, String> {

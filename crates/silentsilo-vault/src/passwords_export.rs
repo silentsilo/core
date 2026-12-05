@@ -79,13 +79,15 @@ pub fn write(
     categories: Option<&str>,
     attachments: &[(Uuid, Zeroizing<Vec<u8>>)],
 ) -> Result<Vec<u8>, VaultError> {
-    write_with(
-        password,
-        entries,
-        categories,
-        attachments,
-        KdfParams::recovery_code(),
-    )
+    write_with(password, entries, categories, attachments, write_params())
+}
+
+/// What an export is sealed with: the unlock password's parameters, since a
+/// person chooses this password too. Until core 1.13 it was the recovery
+/// code's, a quarter of the memory, meant for a random 160-bit code. Every
+/// reader since 1.10.1, the first with exports, accepts these.
+fn write_params() -> KdfParams {
+    KdfParams::unlock_password()
 }
 
 fn write_with(
@@ -133,6 +135,9 @@ fn write_with(
 
     let mut salt = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt);
+    // NFC, as for the unlock password: typed on a Mac the same password can
+    // come as NFD, and opened on Windows it would not match.
+    let password = crate::password::normalized(password);
     let key = Zeroizing::new(kdf.derive(password.as_bytes(), &salt)?);
     let sealed = silentsilo_crypto::seal_with_key(&payload, &key)
         .map_err(|e| VaultError::Crypto(e.to_string()))?;
@@ -179,36 +184,58 @@ pub fn read(password: &str, file: &[u8]) -> Result<PasswordsExport, VaultError> 
     if salt.len() != 16 {
         return Err(not_an_export());
     }
-    let key = Zeroizing::new(header.kdf.derive(password.as_bytes(), &salt)?);
-    let payload = Zeroizing::new(
-        silentsilo_crypto::unseal_with_key(&file[header_at + header_len..], &key).map_err(
-            |_| {
-                VaultError::Crypto(
-                    "Wrong password, or the file was changed since it was made.".into(),
-                )
-            },
-        )?,
-    );
+    // NFC first, as written from core 1.13; then the password exactly as
+    // typed, as an earlier release sealed it.
+    let sealed = &file[header_at + header_len..];
+    let open = |secret: &[u8]| -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
+        let key = Zeroizing::new(header.kdf.derive(secret, &salt)?);
+        Ok(silentsilo_crypto::unseal_with_key(sealed, &key)
+            .ok()
+            .map(Zeroizing::new))
+    };
+    let nfc = crate::password::normalized(password);
+    let opened = match open(nfc.as_bytes())? {
+        Some(payload) => Some(payload),
+        None if nfc.as_str() != password => open(password.as_bytes())?,
+        None => None,
+    };
+    let payload = opened.ok_or_else(|| {
+        VaultError::Crypto("Wrong password, or the file was changed since it was made.".into())
+    })?;
 
     let manifest_len = payload
         .get(..4)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
         .ok_or_else(not_an_export)?;
-    let manifest_bytes = payload.get(4..4 + manifest_len).ok_or_else(not_an_export)?;
+    let manifest_end = manifest_len.checked_add(4).ok_or_else(not_an_export)?;
+    let manifest_bytes = payload.get(4..manifest_end).ok_or_else(not_an_export)?;
     let mut manifest: Manifest =
         serde_json::from_slice(manifest_bytes).map_err(|_| not_an_export())?;
 
-    let mut attachments = HashMap::new();
-    let mut at = 4 + manifest_len;
-    for item in &manifest.attachments {
-        let size = usize::try_from(item.size).map_err(|_| not_an_export())?;
-        let bytes = payload.get(at..at + size).ok_or_else(not_an_export)?;
-        attachments.insert(item.blob_id, Zeroizing::new(bytes.to_vec()));
-        at += size;
-    }
-    if at != payload.len() {
-        return Err(not_an_export());
-    }
+    // On any failure past here the parsed entries are wiped before leaving:
+    // they hold every password in the file.
+    let sliced = (|| {
+        let mut attachments = HashMap::new();
+        let mut at = manifest_end;
+        for item in &manifest.attachments {
+            let size = usize::try_from(item.size).map_err(|_| not_an_export())?;
+            let end = at.checked_add(size).ok_or_else(not_an_export)?;
+            let bytes = payload.get(at..end).ok_or_else(not_an_export)?;
+            attachments.insert(item.blob_id, Zeroizing::new(bytes.to_vec()));
+            at = end;
+        }
+        if at != payload.len() {
+            return Err(not_an_export());
+        }
+        Ok(attachments)
+    })();
+    let attachments = match sliced {
+        Ok(attachments) => attachments,
+        Err(e) => {
+            manifest.entries.iter_mut().for_each(wipe);
+            return Err(e);
+        }
+    };
 
     let entries = manifest
         .entries
@@ -412,9 +439,57 @@ mod tests {
         "c664c81909d119a351c3b7768b95edb198099e30e041d39503d369a3a7b26323";
 
     #[test]
-    fn the_real_parameters_are_the_recovery_codes() {
-        // Pinned: a release that weakens them must change this test.
-        let kdf = KdfParams::recovery_code();
-        assert_eq!((kdf.m_cost, kdf.t_cost, kdf.p_cost), (65_536, 3, 1));
+    fn the_real_parameters_are_the_unlock_passwords() {
+        // Pinned: a release that weakens them must change this test. 256 MiB
+        // is the ceiling every reader since 1.10.1 accepts.
+        let kdf = write_params();
+        assert_eq!((kdf.m_cost, kdf.t_cost, kdf.p_cost), (262_144, 3, 1));
+        assert_eq!(kdf.m_cost, KdfParams::unlock_password().m_cost);
+    }
+
+    /// "Parolă" with the breve as one character (NFC) and as a letter plus
+    /// a combining mark (NFD), as a Mac may send it.
+    const NFC: &str = "Parol\u{0103} lung\u{0103}";
+    const NFD: &str = "Parola\u{0306} lunga\u{0306}";
+
+    #[test]
+    fn the_same_password_in_nfc_and_nfd_opens_the_same_export() {
+        assert_ne!(NFC.as_bytes(), NFD.as_bytes());
+        let (entries, _, _) = sample();
+        for typed in [NFC, NFD] {
+            let file = write_with(typed, &entries, None, &[], quick()).unwrap();
+            assert!(
+                read(NFC, &file).is_ok(),
+                "written as {typed:?}, read as NFC"
+            );
+            assert!(
+                read(NFD, &file).is_ok(),
+                "written as {typed:?}, read as NFD"
+            );
+        }
+    }
+
+    #[test]
+    fn an_export_an_earlier_release_sealed_with_the_raw_password_still_opens() {
+        // Before 1.13 the bytes went to the KDF as typed. Sealed here the same
+        // way, with NFD bytes, as a Mac would have made it.
+        let (entries, _, _) = sample();
+        let mut file = write_with("placeholder", &entries, None, &[], quick()).unwrap();
+        let header_len = u16::from_le_bytes([file[9], file[10]]) as usize;
+        let header: Header = serde_json::from_slice(&file[11..11 + header_len]).unwrap();
+        let salt = hex::decode(&header.salt).unwrap();
+        let key = quick().derive(NFD.as_bytes(), &salt).unwrap();
+        let payload = silentsilo_crypto::unseal_with_key(&file[11 + header_len..], &{
+            quick().derive(b"placeholder", &salt).unwrap()
+        })
+        .unwrap();
+        let resealed = silentsilo_crypto::seal_with_key(&payload, &key).unwrap();
+        file.truncate(11 + header_len);
+        file.extend_from_slice(&resealed);
+        assert!(
+            read(NFD, &file).is_ok(),
+            "the raw bytes are tried after NFC"
+        );
+        assert!(read("wrong", &file).is_err());
     }
 }

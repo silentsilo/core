@@ -552,10 +552,12 @@ incoming changes for good; a week leaves an interrupted upload or a damaged
 record time to be sent again or repaired. One that opens and is no record at
 all (the KEK envelope or a snapshot copied there) counts the same way: anyone
 who can write to storage can copy one. One that opens and still cannot be
-used (a newer build's, or a Lamport value above `LAMPORT_CEILING`, 2^53)
-holds back for as long as it is there. That includes a record naming an
-operation this build does not know and may not skip: replay refuses it, and
-before the pass held it back that refusal failed the whole pass on every pass,
+used (a newer build's, or a Lamport value at or above `LAMPORT_CEILING`,
+2^53) holds back for as long as it is there. The ceiling itself counts: the
+clock would sit on the last number and refuse every later change, so
+`observe_lamport` never follows a value that high either (core 1.13). That
+includes a record naming an operation this build does not know and may not
+skip: replay refuses it, and before the pass held it back that refusal failed the whole pass on every pass,
 with nothing marked delivered and no inbox import. The report says
 `needs_update`. Either kind keeps the pass from compacting and sweeping, since
 the device's view of the silo is then short.
@@ -961,6 +963,10 @@ Read this before "fixing" any of it.
   record, and a device rebuilt from the log did too.
   `tests/arrival_order.rs` applies records one at a time in random causal
   orders; `silentsilo-app/tests/fleet.rs` runs three devices on one storage.
+- **A purge never deletes the root.** The root is never in the trash, so a
+  record naming it was written by a key holder to break the silo; replay
+  skips it there, as it skips a rename of the root (core 1.13; before, an
+  empty silo lost its root and every lookup of the top of the silo failed).
 - **A purge never deletes what its author did not name.** Entries another
   device put in a purged folder meanwhile move to the top of the silo, as do
   entries a later record creates there (`purged_ids`). A rebuild writes
