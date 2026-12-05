@@ -400,6 +400,13 @@ format and the tests on older releases.
   its tags, so one planted there counts for nothing. An empty keys file is
   never written; it reads as broken. One that cannot be read is left alone,
   not taken for empty.
+- A session opened with a key that a removal from storage takes in this pass
+  gets `SyncReport::opened_key_removed`, and the client locks the silo. A
+  removal made here is a tombstone before the pass and is not reported: the
+  user just proved they are there. Nor is a session the password or the
+  recovery code opened. A device that has not synced still opens with the
+  removed key once; the pass after that unlock is where it learns, since
+  opening offline is the point.
 - The pass settles the password after the recovery code and before the
   records, and publishes it after them. Nothing there fails the pass: a copy
   that refuses the envelope still takes the records.

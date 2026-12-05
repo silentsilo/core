@@ -42,6 +42,10 @@ version changed.
   empty) and a JSON line an `"unproven": true` key, so these events are
   marked wherever the log is read.
 - `Vfs::get_password`: one entry by id, for a check on a single entry.
+- `SyncReport::opened_key_removed`: the key this session was opened with
+  was removed on another device and this pass took the removal in. The
+  client locks the silo. A removal made on this device, or a session the
+  password or the recovery code opened, is not reported.
 
 ### Changed
 

@@ -134,6 +134,14 @@ pub struct SyncReport {
     /// holder of the content key can write a removal marker.
     #[serde(default)]
     pub password: PasswordChange,
+    /// The key this session was opened with was removed on another device,
+    /// and this pass is where this device learned it. The client locks the
+    /// silo: whoever removes a key expects it to stop opening the silo.
+    /// Never set for a removal made here, where the user just proved they
+    /// are there, nor for a session the password or the recovery code
+    /// opened.
+    #[serde(default)]
+    pub opened_key_removed: bool,
 }
 
 /// What a pass did to the unlock password this device holds.
@@ -1321,7 +1329,16 @@ async fn pass(
     } else {
         None
     };
+    let mut opened_key_removed = false;
     if let Some(mut local) = local_keys {
+        // The key this session was opened with, if it was still a key here
+        // before the pass. A removal made here is already a tombstone, so
+        // only one that arrives from storage is reported.
+        let opened_with = match state.unlocked(silo.id) {
+            crate::Unlocked::Key(id) => Some(id),
+            _ => None,
+        }
+        .filter(|id| !is_revoked(&local, id));
         // Every copy's markers first: one that was unplugged when a key was
         // removed holds its envelope and no marker, and would put it back.
         let mut marked_anywhere = sync::RevocationMarks::default();
@@ -1348,6 +1365,7 @@ async fn pass(
                 Err(e) => host.warn("keys", &format!("{}: {e}", target.label)),
             }
         }
+        opened_key_removed = opened_with.is_some_and(|id| is_revoked(&local, &id));
         // Never an empty list: it reads as broken.
         if changed
             && !local.keys.is_empty()
@@ -2174,6 +2192,7 @@ async fn pass(
         blob_errors,
         recovery_turned_off,
         password: password_change,
+        opened_key_removed,
     };
 
     // The file list is stale the moment remote changes land.
@@ -2182,6 +2201,13 @@ async fn pass(
     }
 
     Ok(announce(host, silo, report))
+}
+
+/// Whether `credential_id` is a removed key in `keys`.
+fn is_revoked(keys: &silentsilo_vault::StoredFidoKeys, credential_id: &str) -> bool {
+    keys.keys
+        .iter()
+        .any(|k| k.revoked && k.credential_id.eq_ignore_ascii_case(credential_id))
 }
 
 /// Publishes what a pass came to, and hands it back.

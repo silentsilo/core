@@ -259,3 +259,93 @@ async fn a_drive_unplugged_during_a_removal_does_not_bring_the_key_back() {
     let on_working = FolderStore::new(working.path().to_path_buf());
     assert!(on_working.head("keys/bb22.env").await.unwrap().is_none());
 }
+
+impl Device {
+    fn revoke(&self, id: &str) {
+        let mut keys = self.keys();
+        keys.keys
+            .iter_mut()
+            .find(|k| k.credential_id == id)
+            .unwrap()
+            .revoked = true;
+        silentsilo_vault::save_fido_keys(
+            &self.silo.path,
+            &keys,
+            silentsilo_vault::Authority::Machine,
+        )
+        .unwrap();
+    }
+
+    fn opened_with(&self, how: silentsilo_app::Unlocked) {
+        self.state.set_unlocked(self.silo.id, how);
+    }
+
+    async fn report(&self, host: &OneTarget) -> silentsilo_app::SyncReport {
+        run_sync_pass(&self.state, host, &self.silo).await.unwrap()
+    }
+}
+
+/// A desktop with key `aa11` and a phone that joined and added `bb22`, both
+/// synced, each session opened with its own key.
+async fn desktop_and_phone(host: &OneTarget) -> (Device, Device) {
+    let desktop = Device::new(Uuid::new_v4(), None, host);
+    desktop.enrol("aa11", 1);
+    desktop.pass(host).await;
+    let phone = Device::new(desktop.silo.id, Some(desktop.shared_keys()), host);
+    phone.enrol("aa11", 1);
+    phone.enrol("bb22", 2);
+    phone.pass(host).await;
+    desktop.pass(host).await;
+    desktop.opened_with(silentsilo_app::Unlocked::Key("aa11".into()));
+    phone.opened_with(silentsilo_app::Unlocked::Key("bb22".into()));
+    (desktop, phone)
+}
+
+#[tokio::test]
+async fn a_session_whose_key_was_removed_elsewhere_hears_it_once() {
+    let storage = tempfile::tempdir().unwrap();
+    let host = target(&storage);
+    let (desktop, phone) = desktop_and_phone(&host).await;
+    assert!(!phone.report(&host).await.opened_key_removed);
+
+    // The desktop removes the phone's key: the desktop made it, so it is not told.
+    desktop.revoke("bb22");
+    assert!(!desktop.report(&host).await.opened_key_removed);
+
+    // The phone learns it in its next pass, and only in that one.
+    assert!(phone.report(&host).await.opened_key_removed);
+    assert!(!phone.report(&host).await.opened_key_removed);
+}
+
+#[tokio::test]
+async fn removing_here_the_key_this_session_opened_with_is_not_reported() {
+    let storage = tempfile::tempdir().unwrap();
+    let host = target(&storage);
+    let (desktop, _phone) = desktop_and_phone(&host).await;
+    desktop.revoke("aa11");
+    assert!(!desktop.report(&host).await.opened_key_removed);
+}
+
+#[tokio::test]
+async fn a_session_the_password_or_the_code_opened_stays_when_a_key_goes() {
+    let storage = tempfile::tempdir().unwrap();
+    let host = target(&storage);
+    let (desktop, phone) = desktop_and_phone(&host).await;
+    phone.opened_with(silentsilo_app::Unlocked::Password);
+    desktop.revoke("bb22");
+    desktop.pass(&host).await;
+    assert!(!phone.report(&host).await.opened_key_removed);
+    assert_eq!(phone.active_ids(), vec!["aa11"], "the removal did reach it");
+
+    // A third device with a key of its own, opened with the recovery code.
+    let other = Device::new(desktop.silo.id, Some(desktop.shared_keys()), &host);
+    other.enrol("aa11", 1);
+    other.enrol("cc33", 3);
+    other.pass(&host).await;
+    desktop.pass(&host).await;
+    other.opened_with(silentsilo_app::Unlocked::RecoveryCode);
+    desktop.revoke("cc33");
+    desktop.pass(&host).await;
+    assert!(!other.report(&host).await.opened_key_removed);
+    assert_eq!(other.active_ids(), vec!["aa11"], "the removal did reach it");
+}
