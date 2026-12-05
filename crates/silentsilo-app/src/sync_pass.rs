@@ -721,6 +721,25 @@ async fn settle_audit_policy(
         }
     }
 
+    // A personal log still on the classic suite moves to the hybrid one,
+    // once, on a device that trusts its policy. The new policy is dated
+    // after every copy's, so the publishing below spreads it with its key.
+    let (policy, key) = if trusted {
+        let moved = pass.open(host).map(|mut spool| {
+            silentsilo_audit::move_silo_log_to_hybrid(&mut spool, pass.kek.as_bytes(), &policy, now)
+        });
+        match moved {
+            Some(Ok(Some(moved))) => moved,
+            Some(Err(e)) => {
+                host.warn("audit", &e.to_string());
+                (policy, key)
+            }
+            _ => (policy, key),
+        }
+    } else {
+        (policy, key)
+    };
+
     // The key with every way in any copy holds: an organisation key added
     // on one device reaches the others this way.
     let mut merged = key.clone();
@@ -746,6 +765,20 @@ async fn settle_audit_policy(
         host.warn("audit", &e.to_string());
     }
 
+    // The keys a personal log had before, kept beside the queue: a copy
+    // added after the log moved has the records sealed to them and needs
+    // them too, or no other device could read those records.
+    let previous: Vec<AuditKey> = if policy.scope == Scope::Silo {
+        pass.open(host)
+            .map(|spool| spool.previous_keys())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|k| k.scope == Scope::Silo && k.key_id != merged.key_id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     // Tagged only by a device that trusts it: one taken in on first sight,
     // untagged, is spread as it came and never given a tag it did not have.
     let stored = if trusted {
@@ -769,6 +802,14 @@ async fn settle_audit_policy(
         let published = async {
             if copy_key.as_ref() != Some(&merged) {
                 sync::audit_log::write_audit_key(&*target.store, &merged).await?;
+            }
+            for old in &previous {
+                if sync::audit_log::read_audit_key(&*target.store, &old.key_id)
+                    .await?
+                    .is_none()
+                {
+                    sync::audit_log::write_audit_key(&*target.store, old).await?;
+                }
             }
             if older || put_right {
                 sync::audit_log::write_audit_policy(&*target.store, pass.kek, &stored).await?;

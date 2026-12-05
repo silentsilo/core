@@ -24,12 +24,18 @@ pub use keyring::{
     AuditKey, AuditPolicy, BY_SILO, MAX_POLICY_AHEAD_SECS, POLICY_PATH, PolicyKey, Scope,
     audit_key_path,
 };
-pub use record::{KeyId, KeyPair, key_id, open_event, record_key, seal_event};
+pub use record::{
+    KeyId, KeyPair, SUITE, SUITE_HYBRID, key_id, open_event, record_key, seal_event,
+    suite_of_public,
+};
 pub use segment::{
     AUDIT_PREFIX, ChainReport, MAX_NAMED_MISSING, MAX_RECORDS, MAX_SEGMENT_BYTES, Proof, Segment,
     SegmentKey, check_chain, parse_segment_key, segment_key,
 };
-pub use spool::{Pinned, PolicyRead, QUEUE_DIR, Spool, SpoolError, Unchecked, start_silo_log};
+pub use spool::{
+    Pinned, PolicyRead, QUEUE_DIR, Spool, SpoolError, Unchecked, move_silo_log_to_hybrid,
+    start_silo_log,
+};
 
 /// Equal, compared in full whatever the first difference: for checks, so
 /// a forger learns nothing from the time a refusal takes.

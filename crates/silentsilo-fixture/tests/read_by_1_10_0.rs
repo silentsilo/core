@@ -196,7 +196,14 @@ async fn a_1_10_0_device_restores_from_storage_written_today() {
 
         // Each key envelope gives 1.10.0 the same vault key.
         let envelopes = sync_old::fetch_key_envelopes(&*store).await.unwrap();
-        assert_eq!(envelopes.len(), 3, "{name}: 1.10.0 skipped an envelope");
+        let ours = silentsilo_sync::fetch_key_envelopes(&*silentsilo_fixture_store(&root))
+            .await
+            .unwrap();
+        assert_eq!(
+            envelopes.len(),
+            ours.len(),
+            "{name}: 1.10.0 skipped an envelope"
+        );
         for key in &envelopes {
             let wrap = fixture_wrap_key(manifest.vault_id, &as_current(key)).unwrap();
             let opened = vault_old::unwrap_dek_hex(&key.wrapped_dek, &wrap)
@@ -237,7 +244,7 @@ async fn a_1_10_0_device_opens_the_silo_folder_written_today_and_keeps_its_keys(
             .unwrap_or_else(|e| panic!("{name}: 1.10.0 cannot read silo.json: {e}"));
         let keys = vault_old::load_fido_keys(&silo)
             .unwrap_or_else(|e| panic!("{name}: 1.10.0 cannot load keys/fido.json: {e}"));
-        assert_eq!(keys.active().count(), 3, "{name}");
+        assert_eq!(keys.active().count(), ours.active().count(), "{name}");
         assert_eq!(
             keys.keys.iter().filter(|k| k.unconfirmed).count(),
             1,
@@ -306,4 +313,13 @@ async fn a_1_10_0_device_opens_the_silo_folder_written_today_and_keeps_its_keys(
             "{name}: 1.10.0 writes the keys file in other bytes"
         );
     }
+}
+
+/// This build's view of the same storage.
+fn silentsilo_fixture_store(root: &Path) -> Box<dyn silentsilo_store::ObjectStore> {
+    silentsilo_store::StoreConfig::Folder {
+        path: store_dir(root),
+    }
+    .open()
+    .unwrap()
 }

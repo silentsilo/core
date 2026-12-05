@@ -34,6 +34,16 @@
 //! enrolled with, in its own keychain beside the enclave key
 //! ([`point_binding`]), and refuses any other before the enclave is asked.
 //!
+//! Both public keys sit in storage, in the envelope. Diffie-Hellman on
+//! P-256 falls to a large quantum computer, so whoever copies storage today
+//! could recompute a v1 wrap key later. A v2 enrolment therefore also draws
+//! a random secret that never leaves the device: it is kept in the same
+//! keychain item as the point binding, and the wrap key comes from the
+//! agreement and that secret together. Storage alone reproduces nothing,
+//! and the secret is lost exactly when the enclave key is, since both are
+//! bound to this device. A v1 key keeps working; the backend tells the two
+//! apart by the length of the item it keeps.
+//!
 //! Everything here runs on every platform and is tested on every platform;
 //! the enclave itself only enters in `backend/enclave_mac.rs`. The iOS
 //! build uses the same scheme, with its own code reaching the enclave.
@@ -63,6 +73,22 @@ pub const CREDENTIAL_ID_LEN: usize = TAG_LEN + POINT_LEN;
 /// and therefore a new `derivation` value on the envelope, never a silent
 /// edit.
 const HKDF_INFO: &[u8] = b"silentsilo secure-enclave wrap key v1";
+const HKDF_INFO_V2: &[u8] = b"silentsilo secure-enclave wrap key v2";
+
+/// The envelope's `derivation` for a key enrolled before 1.13: the agreement
+/// alone. Still unlocked, never enrolled again.
+pub const DERIVATION_V1: &str = "ecdh-p256-hkdf-sha256-v1";
+/// The agreement and a secret kept on the device. What every enrolment
+/// records from core 1.13.
+pub const DERIVATION_V2: &str = "ecdh-p256-hkdf-sha256-v2";
+
+/// The device secret a v2 key mixes into its wrap key.
+pub const DEVICE_SECRET_LEN: usize = 32;
+
+/// A v1 keychain item: the point binding alone.
+pub const BINDING_V1_LEN: usize = 32;
+/// A v2 keychain item: the point binding, then the device secret.
+pub const BINDING_V2_LEN: usize = BINDING_V1_LEN + DEVICE_SECRET_LEN;
 
 /// What enrolling against an enclave key produces.
 pub struct EnrolMaterial {
@@ -78,11 +104,16 @@ pub struct EnrolMaterial {
     pub device_public: Vec<u8>,
     /// Wraps the DEK. Wiped when this is dropped.
     pub wrap_key: Zeroizing<[u8; 32]>,
+    /// The secret the wrap key was derived with, for the device's keychain
+    /// and nowhere else ([`binding_with_secret`]).
+    pub device_secret: Zeroizing<[u8; DEVICE_SECRET_LEN]>,
+    /// What the envelope records as `derivation`: [`DERIVATION_V2`].
+    pub derivation: &'static str,
 }
 
 /// Agrees with `enclave_public_sec1`, the enclave key's public half as
-/// `SecKeyCopyExternalRepresentation` hands it out, and derives the wrap key
-/// for `vault_id`.
+/// `SecKeyCopyExternalRepresentation` hands it out, draws a device secret
+/// and derives the v2 wrap key for `vault_id` from both.
 pub fn enrol(
     enclave_public_sec1: &[u8],
     vault_id: &str,
@@ -108,7 +139,9 @@ pub fn enrol(
     }
 
     let shared = diffie_hellman(ephemeral.to_nonzero_scalar(), enclave_public.as_affine());
-    let wrap_key = wrap_key_from_shared(shared.raw_secret_bytes(), vault_id);
+    let mut device_secret = Zeroizing::new([0u8; DEVICE_SECRET_LEN]);
+    rand::rng().fill_bytes(device_secret.as_mut());
+    let wrap_key = wrap_key_v2(shared.raw_secret_bytes(), &device_secret, vault_id);
 
     let credential_id = join_credential_id(tag, &ephemeral_public);
 
@@ -117,6 +150,8 @@ pub fn enrol(
         ephemeral_public,
         device_public,
         wrap_key,
+        device_secret,
+        derivation: DERIVATION_V2,
     })
 }
 
@@ -158,6 +193,69 @@ pub fn wrap_key_from_shared(shared_x: &[u8], vault_id: &str) -> Zeroizing<[u8; 3
     hk.expand(HKDF_INFO, out.as_mut())
         .expect("32 bytes is within HKDF-SHA256's output limit");
     out
+}
+
+/// The v2 wrap key: HKDF-SHA256 over the shared secret followed by the
+/// device secret, with the same salt as v1 and its own info string.
+pub fn wrap_key_v2(
+    shared_x: &[u8],
+    device_secret: &[u8; DEVICE_SECRET_LEN],
+    vault_id: &str,
+) -> Zeroizing<[u8; 32]> {
+    let salt = dek_salt_for_vault(vault_id);
+    let mut ikm = Zeroizing::new(Vec::with_capacity(shared_x.len() + DEVICE_SECRET_LEN));
+    ikm.extend_from_slice(shared_x);
+    ikm.extend_from_slice(device_secret);
+    let hk = Hkdf::<Sha256>::new(Some(salt.as_bytes()), &ikm);
+    let mut out = Zeroizing::new([0u8; 32]);
+    hk.expand(HKDF_INFO_V2, out.as_mut())
+        .expect("32 bytes is within HKDF-SHA256's output limit");
+    out
+}
+
+/// How a key the device holds was enrolled, read from its keychain item.
+pub enum Bound {
+    /// The binding alone: a key enrolled before 1.13.
+    V1,
+    /// The binding and the device secret.
+    V2(Zeroizing<[u8; DEVICE_SECRET_LEN]>),
+}
+
+/// The keychain item a v2 enrolment writes: the point binding, then the
+/// device secret.
+pub fn binding_with_secret(
+    point: &[u8],
+    device_secret: &[u8; DEVICE_SECRET_LEN],
+) -> Zeroizing<Vec<u8>> {
+    let mut item = Zeroizing::new(Vec::with_capacity(BINDING_V2_LEN));
+    item.extend_from_slice(&point_binding(point));
+    item.extend_from_slice(device_secret);
+    item
+}
+
+/// Reads a stored keychain item against the point in a credential id:
+/// `None` when the point is not the one enrolled, or the item has neither
+/// length. A release before 1.13 compares the whole item with the binding,
+/// so it refuses a v2 key's point rather than derive a wrong key from it.
+pub fn check_binding(item: &[u8], point: &[u8]) -> Option<Bound> {
+    let digest = point_binding(point);
+    match item.len() {
+        BINDING_V1_LEN if item == digest.as_slice() => Some(Bound::V1),
+        BINDING_V2_LEN if item[..BINDING_V1_LEN] == digest => {
+            let mut secret = Zeroizing::new([0u8; DEVICE_SECRET_LEN]);
+            secret.copy_from_slice(&item[BINDING_V1_LEN..]);
+            Some(Bound::V2(secret))
+        }
+        _ => None,
+    }
+}
+
+/// The wrap key at unlock, by how the key was enrolled.
+pub fn unlock_wrap_key(shared_x: &[u8], bound: &Bound, vault_id: &str) -> Zeroizing<[u8; 32]> {
+    match bound {
+        Bound::V1 => wrap_key_from_shared(shared_x, vault_id),
+        Bound::V2(secret) => wrap_key_v2(shared_x, secret, vault_id),
+    }
 }
 
 /// What a device keeps beside its enclave key at enrolment: the SHA-256 of
@@ -226,11 +324,80 @@ mod tests {
         let enrolled = enrol(&enclave_public, "vault-1", &random_tag()).expect("enrol");
 
         let (_, ephemeral) = split_credential_id(&enrolled.credential_id).expect("our own id");
+        let item = binding_with_secret(ephemeral, &enrolled.device_secret);
+        let bound = check_binding(&item, ephemeral).expect("its own binding");
         let ephemeral = PublicKey::from_sec1_bytes(ephemeral).expect("a point we just made");
         let shared = diffie_hellman(enclave_secret.to_nonzero_scalar(), ephemeral.as_affine());
-        let at_unlock = wrap_key_from_shared(shared.raw_secret_bytes(), "vault-1");
+        let at_unlock = unlock_wrap_key(shared.raw_secret_bytes(), &bound, "vault-1");
 
         assert_eq!(*enrolled.wrap_key, *at_unlock);
+        assert_eq!(enrolled.derivation, DERIVATION_V2);
+    }
+
+    /// What v2 is for: both public keys, which storage holds, and even the
+    /// shared secret, which a quantum computer could recompute from them,
+    /// do not give the wrap key without the secret kept on the device.
+    #[test]
+    fn the_agreement_alone_no_longer_gives_the_wrap_key() {
+        let (enclave_secret, enclave_public) = software_enclave();
+        let enrolled = enrol(&enclave_public, "vault-1", &random_tag()).expect("enrol");
+        let ephemeral = PublicKey::from_sec1_bytes(&enrolled.ephemeral_public).unwrap();
+        let shared = diffie_hellman(enclave_secret.to_nonzero_scalar(), ephemeral.as_affine());
+
+        let v1 = wrap_key_from_shared(shared.raw_secret_bytes(), "vault-1");
+        assert_ne!(*enrolled.wrap_key, *v1);
+        let other_secret = [0u8; DEVICE_SECRET_LEN];
+        let guessed = wrap_key_v2(shared.raw_secret_bytes(), &other_secret, "vault-1");
+        assert_ne!(*enrolled.wrap_key, *guessed);
+    }
+
+    #[test]
+    fn two_enrolments_draw_different_device_secrets() {
+        let (_, enclave_public) = software_enclave();
+        let a = enrol(&enclave_public, "vault-1", &random_tag()).expect("enrol");
+        let b = enrol(&enclave_public, "vault-1", &random_tag()).expect("enrol");
+        assert_ne!(*a.device_secret, *b.device_secret);
+        assert_ne!(*a.device_secret, [0u8; DEVICE_SECRET_LEN]);
+    }
+
+    #[test]
+    fn a_stored_item_says_how_its_key_was_enrolled() {
+        let point = hex::decode(POINT).unwrap();
+        let secret = [0x5a; DEVICE_SECRET_LEN];
+
+        let v1 = point_binding(&point);
+        assert!(matches!(check_binding(&v1, &point), Some(Bound::V1)));
+
+        let v2 = binding_with_secret(&point, &secret);
+        assert_eq!(v2.len(), BINDING_V2_LEN);
+        match check_binding(&v2, &point) {
+            Some(Bound::V2(read)) => assert_eq!(*read, secret),
+            _ => panic!("a v2 item read as something else"),
+        }
+
+        // A point storage put in matches neither, and no other length passes.
+        let (_, planted) = software_enclave();
+        assert!(check_binding(&v1, &planted).is_none());
+        assert!(check_binding(&v2, &planted).is_none());
+        assert!(check_binding(&v2[..40], &point).is_none());
+        assert!(check_binding(&[], &point).is_none());
+        // What a release before 1.13 does with a v2 item: its whole-item
+        // comparison fails, so it refuses rather than derive a v1 key.
+        assert!(!binding_matches(&v2, &point));
+    }
+
+    #[test]
+    fn unlock_picks_the_derivation_the_item_names() {
+        let shared = [0x11; 32];
+        let secret = [0x22; DEVICE_SECRET_LEN];
+        assert_eq!(
+            *unlock_wrap_key(&shared, &Bound::V1, VAULT),
+            *wrap_key_from_shared(&shared, VAULT)
+        );
+        assert_eq!(
+            *unlock_wrap_key(&shared, &Bound::V2(Zeroizing::new(secret)), VAULT),
+            *wrap_key_v2(&shared, &secret, VAULT)
+        );
     }
 
     #[test]
@@ -304,6 +471,39 @@ mod tests {
         assert_eq!(
             hex::encode(*wrap_key_from_shared(&[0x11; 32], VAULT)),
             "5f0d25cde93fcdcd9b9dc283f901f8d2d416ee0aff8363a935b1f006f705f757"
+        );
+    }
+
+    // Known answers for v2, fixed at core 1.13 and checked against an
+    // independent HKDF and P-256 implementation. Same rule as above.
+
+    #[test]
+    fn the_v2_wrap_key_is_the_one_every_device_derives() {
+        assert_eq!(HKDF_INFO_V2, b"silentsilo secure-enclave wrap key v2");
+        assert_eq!(DERIVATION_V1, "ecdh-p256-hkdf-sha256-v1");
+        assert_eq!(DERIVATION_V2, "ecdh-p256-hkdf-sha256-v2");
+        assert_eq!(
+            hex::encode(*wrap_key_v2(&[0x11; 32], &[0x22; 32], VAULT)),
+            "34c5fb7022095cef9fd01cd39122a6b009ca091b455f9672b4e780d9233d26dd"
+        );
+    }
+
+    #[test]
+    fn a_fixed_enclave_key_and_secret_unlock_a_literal_credential_id_to_a_fixed_wrap_key() {
+        let enclave = SecretKey::from_slice(&[0x42; 32]).expect("a valid scalar");
+        let id = hex::decode(CREDENTIAL_ID).unwrap();
+        let (_, point) = split_credential_id(&id).expect("our own id");
+        let item = binding_with_secret(point, &[0x33; DEVICE_SECRET_LEN]);
+        assert_eq!(
+            hex::encode(&*item),
+            "698bea63dc44a344663ff1429aea10842df27b6b991ef25866b2c6c02cdcc5be3333333333333333333333333333333333333333333333333333333333333333"
+        );
+        let bound = check_binding(&item, point).expect("its own item");
+        let point = PublicKey::from_sec1_bytes(point).expect("the base point");
+        let shared = diffie_hellman(enclave.to_nonzero_scalar(), point.as_affine());
+        assert_eq!(
+            hex::encode(*unlock_wrap_key(shared.raw_secret_bytes(), &bound, VAULT)),
+            "38638d2da174bf4189ba8ff3f2252206504b9425837b8255b2cede32bdace974"
         );
     }
 

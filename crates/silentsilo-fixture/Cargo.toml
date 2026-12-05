@@ -63,3 +63,5 @@ silentsilo-vault-v1_11_8 = { package = "silentsilo-vault", git = "https://github
 silentsilo-sync-v1_11_8 = { package = "silentsilo-sync", git = "https://github.com/silentsilo/core", tag = "v1.11.8" }
 silentsilo-store-v1_11_8 = { package = "silentsilo-store", git = "https://github.com/silentsilo/core", tag = "v1.11.8" }
 silentsilo-app = { workspace = true }
+# The enclave's derivation names, checked against the vault's.
+silentsilo-fido = { workspace = true, features = ["enclave"] }

@@ -25,7 +25,7 @@ Anything else needs a version discriminator first.
 | Blob | `blobs/….sslo` | `SSLO_VERSION = 1`, `silentsilo-crypto/blob.rs` | Refuses, naming the version |
 | Recovery envelope | `recovery.env` | `RECOVERY_ENVELOPE_VERSION = 1`, plus stored KDF parameters and the optional `auth` and `auth_dek` tags | Refuses on a newer structure; a parameter change needs no bump. Each tag is absent from the JSON when there is none, so a client that does not know it reads and rewrites the rest unchanged (below) |
 | Unlock password envelope | `unlock-password.env` | `PASSWORD_ENVELOPE_VERSION = 1`, `silentsilo-vault/password.rs`, plus stored KDF parameters and the `auth` and `auth_dek` tags | From core 1.12. At the root, which no release lists, so every earlier one leaves it alone; outside `keys/`, which 1.0.0 to 1.11 read as keys. A build with it refuses a newer version with "update" and never writes over it (below) |
-| Key envelopes | `keys/….env` | **No file version.** Plain JSON of one enrolled key, carrying `kind` (what unwraps its `wrapped_dek`) and `derivation` (how that key was derived from the authenticator) | Ignores an envelope whose `kind` or `derivation` it does not know, and refuses by name when none is left it can use |
+| Key envelopes | `keys/….env` | **No file version.** Plain JSON of one enrolled key, carrying `kind` (what unwraps its `wrapped_dek`) and `derivation` (how that key was derived from the authenticator). From core 1.13 a Touch ID or Face ID key is enrolled with `ecdh-p256-hkdf-sha256-v2`, the same fields and id shape | Ignores an envelope whose `kind` or `derivation` it does not know, and refuses by name when none is left it can use. Every release carries a v2 envelope unchanged and never offers it (`silentsilo-fixture/tests/touch_id_v2_on_old_clients.rs`) |
 | Content KEK | `keys/content.kek` | Sealed payload under the vault DEK | Refuses, naming the version |
 | Inbox key | `inbox/keys/….sealed` | `INBOX_VERSION = 1` inside a sealed payload under the content KEK, `silentsilo-sync/inbox.rs` | 1.0.0 never lists `inbox/`. A build with the inbox skips a key it cannot read |
 | Inbox sender | `inbox/senders/….sealed` | `INBOX_VERSION = 1`, sealed under the content KEK | As above |
@@ -33,7 +33,7 @@ Anything else needs a version discriminator first.
 | Rotation proof | `keys/rotated/<fingerprint>.sealed` | `version: 1` inside a sealed payload under the vault key a rotation retired, `silentsilo-sync` | From core 1.10.0. Earlier builds skip `keys/` objects that are not envelopes or markers (below) |
 | Inbox item | `inbox/items/….sslo` and `….env` | The blob as in `blobs/`; the envelope carries `INBOX_VERSION = 1` | 1.0.0 never lists `inbox/`. A build with the inbox leaves an item of another version where it is and says to update |
 | Activity log segment | `audit/<device>/<seq>.seg` | `SEGMENT_VERSION = 2` in its header from core 1.10 (tagged), 1 before (untagged, still read); each record inside carries `RECORD_VERSION = 1` and its HPKE suite, `silentsilo-audit` | No release before core 1.9.0 lists `audit/`. A build with the log names a newer segment, record or suite rather than misreading it: 1.9.0 refuses a version 2 segment by name, leaves it in storage and reports its number missing (`silentsilo-fixture/tests/audit_tags_on_1_9_0.rs`) |
-| Activity log key | `audit/keys/<key id>.json` | `version: 1`, `silentsilo-audit/keyring.rs` | As above; a newer version is refused by name |
+| Activity log key | `audit/keys/<key id>.json` | `version: 1`, `silentsilo-audit/keyring.rs`; its `suite` is X25519 or, from core 1.13 for a personal log, X-Wing | As above; a newer version or suite is refused by name. A release before 1.13 goes on sealing to the X25519 key it pinned (`silentsilo-fixture/tests/audit_hybrid_on_old_clients.rs`) |
 | Activity log policy | `audit/policy.sealed` | `version: 1` inside a sealed payload under the content KEK, with an optional `auth` from core 1.10 | As above. A release before 1.10 reads the policy and ignores `auth` |
 
 ## Reading a backup from scratch
@@ -265,6 +265,19 @@ published to `keys/….env`. There are three values:
   `public_key` is the device key's own uncompressed point. `platform` is
   true, as for Hello, and means the same thing: the key does not survive the
   device.
+
+  From core 1.13 such a key is enrolled with derivation
+  `ecdh-p256-hkdf-sha256-v2`. Both public points sit in storage, and a large
+  quantum computer could recompute a v1 agreement from them; v2 also draws
+  32 random bytes at enrolment that never leave the device and feeds the
+  agreement followed by them to HKDF-SHA256, same salt, info
+  `silentsilo secure-enclave wrap key v2`. The bytes are kept in the keychain
+  item beside the enclave key that already held the point binding: 32 bytes
+  there is a v1 key, 64 bytes (the binding, then the secret) a v2 one. The
+  envelope has the same fields and id shape as v1. An Apple build from 1.13
+  unlocks both and asks the device holding a v1 key to enrol a new one; every
+  earlier release compares `derivation` exactly (since core 1.6.1, before any
+  Apple build shipped) and skips a v2 envelope like any it cannot reproduce.
 - `android-keystore`, with derivation `keystore-aes-256-gcm-v1`, for the
   Android build: an AES-256 key in the phone's Keystore (StrongBox where the
   phone has one) that allows one operation per strong biometric. The wrap key
@@ -792,15 +805,23 @@ password, a field's value or a file's content.
 
 **A record** is one event sealed with HPKE (RFC 9180), base mode, to the
 log's public key: `SSAR`, `RECORD_VERSION` (1), the suite as three RFC 9180
-identifiers (KEM, KDF, AEAD; this build writes X25519-HKDF-SHA256,
-HKDF-SHA256, AES-256-GCM), the key id (8 bytes: BLAKE3 of the public key),
+identifiers (KEM, KDF, AEAD), the key id (8 bytes: BLAKE3 of the public key),
 the encapsulated key and the ciphertext, each length-prefixed. The info
 string is `silentsilo audit v1`; the associated data binds the writing
 device's id and the key id, so a record moved under another device does not
 open. A device seals each event the moment it happens and queues it; it
 never needs to read one back. A suite this build does not know is refused
-by name, which is what lets a later build move to a post-quantum KEM for
-logs kept for years.
+by name.
+
+Two suites exist. `0x0020, 0x0001, 0x0002` is DHKEM(X25519, HKDF-SHA256),
+HKDF-SHA256, AES-256-GCM, written since 1.9.0. `0x647a, 0x0001, 0x0002`, from
+core 1.13, is X-Wing (ML-KEM-768 with X25519), HKDF-SHA256, AES-256-GCM: the
+public key is in storage, and records sealed with X25519 alone would open to
+a large quantum computer, while X-Wing holds unless both its halves fall.
+Which suite a key is for follows from its public key's length (32 or 1216
+bytes), so a device's pin needed no new field. `hpke` is pinned exactly, and
+a record sealed once with a fixed key is opened by a test in every build
+(`silentsilo-audit/src/record.rs`, `hybrid_vectors`).
 
 **A segment** is a batch of one device's records: `SSAS`, `SEGMENT_VERSION`,
 the device id, `seq` (from 0 per device), `prev` (the BLAKE3 of the
@@ -843,7 +864,10 @@ number missing. In its own outbox, after a downgrade, it renames one to
 again.
 
 **The key** is a random HPKE key pair, not one derived from any security
-key, so retiring or losing a key never makes old logs unreadable.
+key, so retiring or losing a key never makes old logs unreadable. From core
+1.13 a personal log's key is X-Wing; an organisation's stays X25519, because
+every device pins it for good and one on an earlier release could not read
+an X-Wing key, so it would write nothing to a log that must stay on.
 `audit/keys/<key id>.json` holds the public half, the suite, the scope
 (`org` or `silo`) and the private half wrapped once per way in: under each
 organisation key's wrap key on an administered silo, so devices write the
@@ -869,6 +893,22 @@ The app deletes a segment, whole, only for the holder of an organisation
 key and only once it is past the retention, never below 90 days whatever
 the policy says, and never one whose tag does not check. A retention under
 90 days is refused when it is set.
+
+**Moving a personal log to X-Wing.** A device from core 1.13 that trusts
+its policy (its tag checked under the current DEK) and finds its personal
+log pinned to an X25519 key makes an X-Wing key, wraps it under the content
+KEK like the first, and writes a policy naming it with the same setting and
+retention, dated after the old one and tagged. Every copy gets both at the
+same pass; the X25519 key stays in storage, and beside the device's queue
+(`previous-keys/`), for the records that name it. A silo with no copies has
+no pass, so it moves when it is opened; a copy added later gets the keys the
+queue kept as well as the current one, so a device reading only that copy
+opens every record. Two devices that move at
+once each write a key; the newer policy wins on both, as for any personal
+log. A release before 1.13 cannot read the new key, so it goes on sealing to
+the X25519 key it pinned, whose records every reader opens; its own log
+reader counts the X-Wing records as not opening with the log's key until it
+is updated.
 
 From core 1.10 the policy carries `auth`: keyed BLAKE3, hex, under
 `derive_key("silentsilo audit policy auth v1", vault DEK)`, over its other

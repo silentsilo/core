@@ -227,4 +227,17 @@ mod tests {
         };
         assert!(check(&guarded).is_err());
     }
+
+    #[test]
+    fn the_hybrid_post_quantum_group_is_offered_first() {
+        let config = client_config().expect("builds on desktop");
+        let first = config.crypto_provider().kx_groups[0].name();
+        assert_eq!(first, rustls::NamedGroup::X25519MLKEM768);
+        // The default provider reqwest builds its own clients from.
+        let default = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(
+            default.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
 }

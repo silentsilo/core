@@ -41,6 +41,14 @@ pub const KIND_ANDROID_KEYSTORE: &str = "android-keystore";
 /// public key rides in the credential id, after a 16-byte tag.
 pub const DERIVATION_ECDH_P256_V1: &str = "ecdh-p256-hkdf-sha256-v1";
 
+/// The v1 agreement and a random secret kept on the device, in the keychain
+/// item beside the enclave key, through HKDF-SHA256 with its own info string.
+/// What an Apple device enrols from core 1.13: both public keys sit in
+/// storage, and a quantum computer could recompute a v1 agreement from them,
+/// but not the secret. A release before 1.13 skips such an envelope like any
+/// derivation it cannot reproduce.
+pub const DERIVATION_ECDH_P256_V2: &str = "ecdh-p256-hkdf-sha256-v2";
+
 /// How an Android Keystore key's wrap key is reached: 32 random bytes chosen
 /// at enrolment, encrypted with AES-256-GCM under a Keystore key that allows
 /// one operation per strong biometric, with `silentsilo-dek-v1:{vault_id}` as
@@ -58,13 +66,17 @@ pub const DERIVATION_KEYSTORE_AES_GCM_V1: &str = "keystore-aes-256-gcm-v1";
 /// vectors keep the two in step.
 struct DeviceKind {
     kind: &'static str,
+    /// What an enrolment on this build records.
     derivation: &'static str,
+    /// Earlier derivations of the same kind this build still unlocks.
+    still_reads: &'static [&'static str],
     id_len: usize,
 }
 
 const SECURE_ENCLAVE: DeviceKind = DeviceKind {
     kind: KIND_SECURE_ENCLAVE,
-    derivation: DERIVATION_ECDH_P256_V1,
+    derivation: DERIVATION_ECDH_P256_V2,
+    still_reads: &[DERIVATION_ECDH_P256_V1],
     // Tag, then the uncompressed ephemeral point.
     id_len: 16 + 65,
 };
@@ -72,6 +84,7 @@ const SECURE_ENCLAVE: DeviceKind = DeviceKind {
 const ANDROID_KEYSTORE: DeviceKind = DeviceKind {
     kind: KIND_ANDROID_KEYSTORE,
     derivation: DERIVATION_KEYSTORE_AES_GCM_V1,
+    still_reads: &[],
     // Tag, nonce, then the wrapped 32-byte key and its GCM tag.
     id_len: 16 + 12 + 48,
 };
@@ -113,7 +126,10 @@ fn usable_on(
         return hex::decode(credential_id).is_ok();
     }
     match device_kind {
-        Some(here) if here.kind == kind && here.derivation == derivation => {
+        Some(here)
+            if here.kind == kind
+                && (here.derivation == derivation || here.still_reads.contains(&derivation)) =>
+        {
             device_key_id_well_formed(here, credential_id)
         }
         _ => false,
@@ -208,6 +224,13 @@ impl StoredFidoCredential {
     /// key's fate.
     pub fn managed(&self) -> bool {
         self.policy == POLICY_ORG
+    }
+
+    /// A Touch ID or Face ID key enrolled before core 1.13, whose wrap key
+    /// storage alone would give a quantum computer. It still opens the silo;
+    /// the device that holds it is asked to enrol a new one and remove it.
+    pub fn derivation_superseded(&self) -> bool {
+        self.kind == KIND_SECURE_ENCLAVE && self.derivation == DERIVATION_ECDH_P256_V1
     }
 }
 
@@ -500,6 +523,8 @@ mod tests {
         // An envelope written before the fields existed reads as these.
         assert_eq!(default_kind(), "fido2");
         assert_eq!(default_derivation(), "hmac-secret-v1");
+        // From 1.13, beside the v1 string, which stays readable.
+        assert_eq!(DERIVATION_ECDH_P256_V2, "ecdh-p256-hkdf-sha256-v2");
         // Device key ids: tag and point; tag, nonce, key and GCM tag.
         assert_eq!(SECURE_ENCLAVE.id_len, 81);
         assert_eq!(ANDROID_KEYSTORE.id_len, 76);
@@ -643,9 +668,31 @@ mod tests {
         let enclave_id = device_id(&SECURE_ENCLAVE);
         let keystore_id = device_id(&ANDROID_KEYSTORE);
         let ecdh = DERIVATION_ECDH_P256_V1;
+        let ecdh_v2 = DERIVATION_ECDH_P256_V2;
         let aes = DERIVATION_KEYSTORE_AES_GCM_V1;
 
         assert!(usable_on(apple, KIND_SECURE_ENCLAVE, ecdh, &enclave_id));
+        assert!(usable_on(apple, KIND_SECURE_ENCLAVE, ecdh_v2, &enclave_id));
+        assert!(!usable_on(
+            android,
+            KIND_SECURE_ENCLAVE,
+            ecdh_v2,
+            &enclave_id
+        ));
+        assert!(!usable_on(None, KIND_SECURE_ENCLAVE, ecdh_v2, &enclave_id));
+        assert!(!usable_on(
+            android,
+            KIND_ANDROID_KEYSTORE,
+            ecdh_v2,
+            &keystore_id
+        ));
+        // A derivation nobody wrote yet is not guessed at.
+        assert!(!usable_on(
+            apple,
+            KIND_SECURE_ENCLAVE,
+            "ecdh-p256-hkdf-sha256-v3",
+            &enclave_id
+        ));
         assert!(usable_on(android, KIND_ANDROID_KEYSTORE, aes, &keystore_id));
 
         // Another platform's kind, a derivation the kind does not use, and
@@ -683,6 +730,20 @@ mod tests {
                 .len(),
             expected
         );
+    }
+
+    #[test]
+    fn only_a_v1_touch_id_key_is_superseded() {
+        let mut v1 = device(&SECURE_ENCLAVE, &device_id(&SECURE_ENCLAVE));
+        v1.derivation = DERIVATION_ECDH_P256_V1.into();
+        assert!(v1.derivation_superseded());
+        assert!(!device(&SECURE_ENCLAVE, "x").derivation_superseded());
+        assert!(!device(&ANDROID_KEYSTORE, "x").derivation_superseded());
+        assert!(!fido2("aa11").derivation_superseded());
+        // A v1 key is still offered: superseded is not unusable.
+        let keys = StoredFidoKeys { keys: vec![v1] };
+        let expected = usize::from(cfg!(any(target_os = "macos", target_os = "ios")));
+        assert_eq!(keys.usable().count(), expected);
     }
 
     #[test]

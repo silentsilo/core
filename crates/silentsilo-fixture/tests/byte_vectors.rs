@@ -261,10 +261,41 @@ const KEY_ENVELOPE_FOREIGN: &str = r#"{"kind":"touch-id-of-the-future","credenti
 /// and skips it; a Mac or an iPhone lists it as usable.
 const KEY_ENVELOPE_SECURE_ENCLAVE: &str = r#"{"kind":"secure-enclave","derivation":"ecdh-p256-hkdf-sha256-v1","credential_id":"000102030405060708090a0b0c0d0e0f046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5","public_key":"047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1","key_slot":3,"rp_id":"silentsilo.com","label":"MacBook Air Touch ID","wrapped_dek":"beefcafe","platform":true,"revoked":false}"#;
 
+/// A Secure Enclave envelope enrolled from core 1.13: the same fields and id
+/// shape as v1, the derivation names the device secret mixed in.
+const KEY_ENVELOPE_SECURE_ENCLAVE_V2: &str = r#"{"kind":"secure-enclave","derivation":"ecdh-p256-hkdf-sha256-v2","credential_id":"101112131415161718191a1b1c1d1e1f046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5","public_key":"047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1","key_slot":5,"rp_id":"silentsilo.com","label":"iPhone Face ID","wrapped_dek":"cafed00d","platform":true,"revoked":false}"#;
+
 /// An Android Keystore envelope. The credential id is the 16-byte tag
 /// naming the Keystore key, the 12-byte nonce, then the wrapped 32-byte key
 /// and its GCM tag. There is no public key to record.
 const KEY_ENVELOPE_ANDROID_KEYSTORE: &str = r#"{"kind":"android-keystore","derivation":"keystore-aes-256-gcm-v1","credential_id":"101112131415161718191a1b1c1d1e1f202122232425262728292a2b303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f","public_key":"","key_slot":4,"rp_id":"silentsilo.com","label":"Galaxy S23 Ultra","wrapped_dek":"cafebeef","platform":true,"revoked":false}"#;
+
+#[test]
+fn the_v2_secure_enclave_envelope_decodes_and_is_offered_where_v1_is() {
+    silentsilo_fixture::sqlite_ready();
+    use silentsilo_vault::{StoredFidoCredential, StoredFidoKeys};
+
+    let key: StoredFidoCredential = serde_json::from_str(KEY_ENVELOPE_SECURE_ENCLAVE_V2)
+        .expect("a v2 Secure Enclave envelope cannot be read");
+    assert_eq!(key.kind, silentsilo_vault::KIND_SECURE_ENCLAVE);
+    assert_eq!(key.derivation, silentsilo_vault::DERIVATION_ECDH_P256_V2);
+    assert_eq!(
+        key.derivation,
+        silentsilo_fido::enclave::DERIVATION_V2,
+        "the vault and the enclave backend name v2 differently"
+    );
+    assert_eq!(
+        silentsilo_vault::DERIVATION_ECDH_P256_V1,
+        silentsilo_fido::enclave::DERIVATION_V1
+    );
+    assert_eq!(key.credential_id.len(), 2 * 81, "the id is tag plus point");
+    assert!(!key.derivation_superseded());
+
+    let keys = StoredFidoKeys { keys: vec![key] };
+    let usable = usize::from(cfg!(any(target_os = "macos", target_os = "ios")));
+    assert_eq!(keys.usable().count(), usable);
+    assert_eq!(keys.credential_ids_bytes().expect("hex").len(), usable);
+}
 
 #[test]
 fn the_secure_enclave_envelope_still_decodes() {
@@ -434,13 +465,14 @@ fn an_installed_1_0_0_client_carries_device_keys_and_unlocks_with_its_own() {
         KEY_ENVELOPE_SECURE_ENCLAVE,
         KEY_ENVELOPE_ANDROID_KEYSTORE,
         KEY_ENVELOPE_FOREIGN,
+        KEY_ENVELOPE_SECURE_ENCLAVE_V2,
     ];
     let old: Vec<v1_0_0::StoredFidoCredential> = envelopes
         .iter()
         .map(|e| serde_json::from_str(e).expect("1.0.0 parses every envelope"))
         .collect();
     let old = v1_0_0::StoredFidoKeys { keys: old };
-    assert_eq!(old.active().count(), 4, "all are enrolled on the silo");
+    assert_eq!(old.active().count(), 5, "all are enrolled on the silo");
     assert_eq!(old.usable().count(), 1, "only the FIDO2 key is offered");
     assert_eq!(
         old.credential_ids_bytes()

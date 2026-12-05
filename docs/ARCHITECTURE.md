@@ -143,6 +143,20 @@ thing that can be wrong.
   newer local one is spread at the next pass instead. A key file is merged
   with the one on this device, never written over it, so a reading key added
   meanwhile stays.
+- **The move to X-Wing.** From core 1.13 a personal log's key is X-Wing,
+  the hybrid of ML-KEM-768 and X25519; an organisation's stays X25519,
+  because its devices pin it for good and an earlier release could not read
+  an X-Wing key. A device that trusts its policy and finds its personal log
+  pinned to an X25519 key moves it in `settle_audit_policy`
+  (`move_silo_log_to_hybrid`): a new key and a newer tagged policy with the
+  same setting and retention, which the same pass spreads to every copy. The
+  queue keeps the key it replaced in `previous-keys/`, so a silo with no
+  copies still reads what was sealed to it. A silo with no copies has no
+  pass and moves when opened (`AppState::start_audit_by_default`); the pass
+  writes the kept keys to any copy that lacks them, so a copy added after
+  the move carries every key its records name. A release before 1.13 cannot
+  read the new key; the pass that asks for it skips it and the device goes
+  on sealing to its X25519 key, whose records every reader opens.
 - **Reading.** Gathering is the caller's and reading is shared: the app and
   the extract tool both hand their segments to
   `silentsilo_audit::reading::read_log`. Reading
@@ -163,8 +177,10 @@ thing that can be wrong.
   own key. An organisation's opens only with an organisation key's wrap key.
   The cache is never pruned to match storage: a segment deleted from every
   copy stays readable here, so whoever can delete in storage cannot erase
-  what this computer already read. Opening a record is about 150
-  microseconds of X25519 and AES-GCM, so records are opened on every core
+  what this computer already read. A personal log also opens with the keys
+  the queue kept when it moved to another (`Spool::previous_keys`). Opening
+  a record is about 150 microseconds of X25519 and AES-GCM (an X-Wing record
+  costs more, for the ML-KEM half), so records are opened on every core
   (`reading::read_log_with`), and what was opened is kept in `AppState` per
   silo (`audit_opened`), matched by each segment's bytes: the next read
   opens only new segments. That is the log in clear, so it stays in memory
@@ -183,7 +199,7 @@ thing that can be wrong.
 ```mermaid
 flowchart TD
     FIDO2["FIDO2 hmac-secret<br/>(per enrolled key)"] -->|"wraps"| DEK
-    SE["Secure Enclave ECDH / Android Keystore AES<br/>(macOS, iOS, Android, per enrolled key)"] -->|"wraps"| DEK
+    SE["Secure Enclave ECDH + device secret / Android Keystore AES<br/>(macOS, iOS, Android, per enrolled key)"] -->|"wraps"| DEK
     DS["device secret<br/>(keyring, per device)<br/>Argon2id + vault.salt"] -->|"wraps, until a key is enrolled"| DEK
     RC["recovery code<br/>(160-bit, on paper)<br/>Argon2id + salt in envelope"] -->|"wraps"| DEK
     PWD["unlock password<br/>(user-chosen, from 1.12)<br/>Argon2id 256 MiB + salt in envelope"] -->|"wraps"| DEK

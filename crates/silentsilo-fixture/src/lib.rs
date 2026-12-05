@@ -19,9 +19,10 @@
 //! - real blobs under real content keys, in the silo folder and in
 //!   storage, for every file row and for one password attachment;
 //! - one more password entry, carrying that attachment;
-//! - `keys/fido.json` with three keys, each published to `keys/` as its
-//!   envelope: the test authenticator's FIDO2 key, and a Secure Enclave and
-//!   an Android Keystore key of the right shape. The last is marked
+//! - `keys/fido.json` with its keys, each published to `keys/` as its
+//!   envelope: the test authenticator's FIDO2 key, a Secure Enclave and an
+//!   Android Keystore key of the right shape, and from core 1.13 a second
+//!   Secure Enclave key with the v2 derivation. The Keystore key is marked
 //!   `unconfirmed` in the silo folder, which publishing leaves out. Their
 //!   wrap keys are fixed, see [`fixture_wrap_key`];
 //! - `master.dek.enc` under the first key, as enrolment leaves it, so the
@@ -298,7 +299,9 @@ async fn rebuild_from_store(root: &Path, code: &str) -> Result<Rebuilt, String> 
 
 /// A personal activity log as 1.9.0 first wrote it to storage: the key with
 /// its private half wrapped under the content key, the sealed policy, and
-/// one device's run of two chained segments.
+/// one device's run of two chained segments. Then, from core 1.13, what a
+/// device does on moving the log to the hybrid suite: a second key, a newer
+/// policy naming it, and a third segment in the same chain sealed to it.
 async fn write_activity_log(store: &dyn ObjectStore, session: &VaultSession) -> Result<(), String> {
     use silentsilo_audit::{
         AuditKey, AuditPolicy, BY_SILO, Event, KeyPair, Scope, Segment, codes, seal_event,
@@ -306,7 +309,8 @@ async fn write_activity_log(store: &dyn ObjectStore, session: &VaultSession) -> 
     let err = |e: silentsilo_audit::AuditError| e.to_string();
     let sync = |e: silentsilo_sync::SyncError| e.to_string();
 
-    let keys = KeyPair::generate();
+    // Classic, as 1.9.0 wrote it; the hybrid key follows below.
+    let keys = KeyPair::generate_classic();
     let mut key = AuditKey::new(&keys, Scope::Silo, 1_789_000_000);
     key.wrap_for(BY_SILO, &keys.private, session.kek.as_bytes())
         .map_err(err)?;
@@ -357,6 +361,44 @@ async fn write_activity_log(store: &dyn ObjectStore, session: &VaultSession) -> 
             .await
             .map_err(|e| e.to_string())?;
     }
+
+    // The move to the hybrid suite.
+    let hybrid = KeyPair::generate();
+    let mut hybrid_key = AuditKey::new(&hybrid, Scope::Silo, 1_790_000_000);
+    hybrid_key
+        .wrap_for(BY_SILO, &hybrid.private, session.kek.as_bytes())
+        .map_err(err)?;
+    let moved = AuditPolicy::new(true, &hybrid.id(), None, Scope::Silo, 1_790_000_000)
+        .tagged(&silentsilo_audit::PolicyKey::new(session.dek.as_bytes()));
+    silentsilo_sync::audit_log::write_audit_key(store, &hybrid_key)
+        .await
+        .map_err(sync)?;
+    silentsilo_sync::audit_log::write_audit_policy(store, &session.kek, &moved)
+        .await
+        .map_err(sync)?;
+    let mut records = Vec::new();
+    for mut event in [
+        Event::new(codes::UNLOCKED, 0).with("key", "MacBook Touch ID"),
+        Event::new(codes::LOCKED, 0),
+    ] {
+        event.i = i;
+        event.t = 1_790_000_000_000 + i as i64 * 1000;
+        records.push(seal_event(&hybrid.public, device, &event).map_err(err)?);
+        i += 1;
+    }
+    let segment = Segment {
+        device,
+        seq: 2,
+        prev,
+        closed_at: 1_790_000_000_000 + i as i64 * 1000,
+        records,
+        tag: None,
+    }
+    .tag_with(&silentsilo_audit::SegmentKey::new(session.kek.as_bytes()));
+    store
+        .put(&segment.key(), segment.to_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -852,6 +894,12 @@ fn enclave_key_id() -> Vec<u8> {
     [&b"fixture-enclave1"[..], &[0x04], &[0xe5; 64]].concat()
 }
 
+/// A Secure Enclave credential id enrolled with the v2 derivation. The same
+/// shape as v1: only the `derivation` and the device's keychain differ.
+fn enclave_v2_key_id() -> Vec<u8> {
+    [&b"fixture-enclv2-1"[..], &[0x04], &[0xe6; 64]].concat()
+}
+
 /// An Android Keystore credential id: 16-byte tag, 12-byte nonce, then 48
 /// bytes of wrapped key and tag.
 fn keystore_key_id() -> Vec<u8> {
@@ -868,11 +916,11 @@ pub fn fixture_wrap_key(vault_id: Uuid, key: &StoredFidoCredential) -> Option<[u
         hasher.update(format!("silentsilo-dek-v1:{vault_id}").as_bytes());
         return Some(*hasher.finalize().as_bytes());
     }
-    (id == enclave_key_id() || id == keystore_key_id())
+    (id == enclave_key_id() || id == enclave_v2_key_id() || id == keystore_key_id())
         .then(|| blake3::derive_key(DEVICE_WRAP_CONTEXT, &id))
 }
 
-/// The rich fixture's three keys, each wrapping `dek` under its
+/// The rich fixture's keys, each wrapping `dek` under its
 /// [`fixture_wrap_key`].
 pub fn fixture_keys(
     vault_id: Uuid,
@@ -914,6 +962,13 @@ pub fn fixture_keys(
             keystore_key_id(),
             2,
             "Telefonul Anei",
+        ),
+        entry(
+            silentsilo_vault::KIND_SECURE_ENCLAVE,
+            silentsilo_vault::DERIVATION_ECDH_P256_V2,
+            enclave_v2_key_id(),
+            3,
+            "iPhone Face ID",
         ),
     ];
     // Taken in from storage and not used here yet. Local only: the

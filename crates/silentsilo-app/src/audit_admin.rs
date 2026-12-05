@@ -57,7 +57,10 @@ impl AppState {
         }
         let now_ms = now_ms();
         let now = now_ms / 1000;
-        let keys = KeyPair::generate();
+        // Classic, not hybrid: every device pins an organisation's key for
+        // good, and one on a release before 1.13 cannot read a hybrid key,
+        // so it would write nothing to a log that must stay on.
+        let keys = KeyPair::generate_classic();
         let mut key = AuditKey::new(&keys, Scope::Org, now);
         key.wrap_for(&touch.credential_id, &keys.private, &touch.wrap_key)
             .map_err(|e| e.to_string())?;

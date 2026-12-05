@@ -9,6 +9,55 @@ This repository has its own version line, separate from the desktop
 application's. A client pins a tag from here; the tag it pins is what its
 release notes should say.
 
+## [Unreleased] - post-quantum
+
+Two new values in existing formats, both of which every earlier release
+refuses by name or skips: the key envelope derivation
+`ecdh-p256-hkdf-sha256-v2` and the activity log suite X-Wing. No format
+version changed.
+
+### Added
+
+- Touch ID and Face ID keys are enrolled with derivation
+  `ecdh-p256-hkdf-sha256-v2`: the P-256 agreement and 32 random bytes kept
+  on the device, in the keychain item that already held the point binding.
+  Both public points sit in storage, so a large quantum computer could have
+  recomputed a v1 wrap key from a copy of it; it cannot recompute v2.
+  `silentsilo_fido::enclave` (`DERIVATION_V2`, `wrap_key_v2`,
+  `check_binding`), `silentsilo_vault::DERIVATION_ECDH_P256_V2`. Apple builds
+  still unlock v1 keys; `StoredFidoCredential::derivation_superseded` names
+  them so the client can ask for a new one.
+- A personal activity log is sealed with HPKE X-Wing (ML-KEM-768 with
+  X25519, suite `0x647a, 0x0001, 0x0002`). A device that trusts its policy
+  moves a log still on X25519 to a new X-Wing key at its next sync pass
+  (`silentsilo_audit::move_silo_log_to_hybrid`); the queue keeps the old key
+  (`Spool::previous_keys`) and the reader opens both. A silo with no copies
+  moves when opened (`AppState::start_audit_by_default`), and the pass writes
+  the kept keys to a copy that lacks them. An organisation's log stays on
+  X25519, since its devices pin the key for good.
+- `CRYPTO.md`, "Quantum computers": what a copy of storage taken today gives
+  a quantum computer later, object by object.
+
+### Changed
+
+- rustls is built with `prefer-post-quantum`, so every TLS client in the
+  build offers X25519MLKEM768 first. It was already on through the S3 SDK;
+  now it is asked for directly and a test holds it.
+- `hpke` is pinned to `=0.14.1`, with a known-answer X-Wing record.
+
+### Compatibility
+
+- Every release from 1.0.0 carries a v2 envelope unchanged and never offers
+  it; 1.6.1, 1.10.0, 1.10.4 and 1.11.8 reconcile past it without revoking or
+  rewriting it (`silentsilo-fixture/tests/touch_id_v2_on_old_clients.rs`).
+- 1.9.0 refuses an X-Wing log key and record by name; 1.10.0, 1.10.4 and
+  1.11.8 read the policy naming it, refuse the key and go on with the
+  X25519 key they pinned (`audit_hybrid_on_old_clients.rs`). Their log
+  reader counts X-Wing records as not opening with the log's key until they
+  are updated.
+- The rich fixture carries a v2 Touch ID key and a log moved to X-Wing; the
+  committed fixtures read as before.
+
 ## [1.12.0] - unlock password
 
 A new persisted format, the unlock password envelope, and an optional

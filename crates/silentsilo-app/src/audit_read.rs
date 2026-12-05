@@ -130,7 +130,7 @@ fn gather_local(state: &AppState, silo: &SiloEntry, reader: &Reader) -> Result<L
             silentsilo_vfs::device_id(&session.conn).map_err(|e| e.to_string())?,
         )
     };
-    let (key, outbox, pending) = {
+    let (key, previous, outbox, pending) = {
         let spool = state.audit_spool(silo.id)?;
         let key = spool
             .key()
@@ -141,6 +141,7 @@ fn gather_local(state: &AppState, silo: &SiloEntry, reader: &Reader) -> Result<L
             ))?;
         (
             key,
+            spool.previous_keys(),
             spool.outbox().map_err(|e| e.to_string())?,
             spool.pending().map_err(|e| e.to_string())?,
         )
@@ -167,6 +168,20 @@ fn gather_local(state: &AppState, silo: &SiloEntry, reader: &Reader) -> Result<L
         .to_string()
     })?;
 
+    let mut keys = vec![(pinned_id, private)];
+    if matches!(reader, Reader::Silo) {
+        for old in previous {
+            if let (Ok(public), Ok(private)) =
+                (old.public(), old.unwrap_with(BY_SILO, kek.as_bytes()))
+            {
+                let id = key_id(&public);
+                if !keys.iter().any(|(known, _)| *known == id) {
+                    keys.push((id, private));
+                }
+            }
+        }
+    }
+
     let cache = root.join(CACHE_DIR);
     let tags = SegmentKey::new(kek.as_bytes());
     let mut segments: BTreeMap<(Uuid, u64), Segment> = BTreeMap::new();
@@ -185,9 +200,10 @@ fn gather_local(state: &AppState, silo: &SiloEntry, reader: &Reader) -> Result<L
         tags,
         cache,
         // A personal log may have had an earlier key, from a device that
-        // started it before it heard of this one: its records open with
-        // it. Those keys live on the copies.
-        keys: vec![(pinned_id, private)],
+        // started it before it heard of this one, or the classic key it
+        // moved from: its records open with it. Those keys live on the
+        // copies, and the ones this computer used are kept beside its queue.
+        keys,
         segments,
         pending,
     })

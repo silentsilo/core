@@ -38,7 +38,7 @@ fn run(keys: &KeyPair, device: Uuid) -> Vec<Segment> {
 #[test]
 fn a_tagged_segment_is_refused_by_name_and_left_out_as_missing() {
     silentsilo_fixture::sqlite_ready();
-    let keys = KeyPair::generate();
+    let keys = KeyPair::generate_classic();
     let device = Uuid::new_v4();
     let run = run(&keys, device);
 
@@ -63,7 +63,7 @@ fn a_tagged_segment_is_refused_by_name_and_left_out_as_missing() {
 #[test]
 fn a_policy_carrying_its_tag_reads_as_before() {
     silentsilo_fixture::sqlite_ready();
-    let keys = KeyPair::generate();
+    let keys = KeyPair::generate_classic();
     let policy = AuditPolicy::new(true, &keys.id(), Some(365), Scope::Org, 1_789_000_000)
         .tagged(&PolicyKey::new(&[8; 32]));
     assert!(policy.auth.is_some());
@@ -81,7 +81,7 @@ fn a_queue_this_build_wrote_opens_on_1_9_0_and_comes_back_whole() {
     silentsilo_fixture::sqlite_ready();
     let dir = tempfile::tempdir().unwrap();
     let device = Uuid::new_v4();
-    let keys = KeyPair::generate();
+    let keys = KeyPair::generate_classic();
     let key = AuditKey::new(&keys, Scope::Silo, 1);
     let on = AuditPolicy::new(true, &keys.id(), None, Scope::Silo, 1);
     {

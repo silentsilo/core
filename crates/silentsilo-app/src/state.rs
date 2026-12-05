@@ -491,7 +491,9 @@ impl AppState {
     /// The log is on by default. A silo with copies gets it at its first
     /// sync pass, once every copy has answered that nobody set it; one with
     /// no copies has nobody to ask, and gets it here, when it is opened.
-    /// Nothing happens once the log was ever set, on or off.
+    /// Nothing starts once the log was ever set, on or off. A silo with no
+    /// copies also has no pass to move its personal log to the hybrid suite,
+    /// so that happens here too.
     pub fn start_audit_by_default(&self, host: &dyn Host, id: Uuid) -> Result<(), String> {
         if !host.targets(id).is_empty() {
             return Ok(());
@@ -508,13 +510,21 @@ impl AppState {
                 .clone()
         };
         let mut spool = self.audit_spool(id)?;
-        if spool.pinned().is_some() || spool.policy().map_err(|e| e.to_string())?.is_some() {
-            return Ok(());
-        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
+        let policy = spool.policy().map_err(|e| e.to_string())?;
+        if spool.pinned().is_some() || policy.is_some() {
+            // Only a pin this device trusts, as in the pass.
+            if spool.pinned().is_some_and(|p| p.proven)
+                && let Some(policy) = policy
+            {
+                silentsilo_audit::move_silo_log_to_hybrid(&mut spool, kek.as_bytes(), &policy, now)
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
         silentsilo_audit::start_silo_log(&mut spool, kek.as_bytes(), now)
             .map(|_| ())
             .map_err(|e| e.to_string())

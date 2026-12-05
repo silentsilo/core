@@ -219,22 +219,32 @@ from a key agreement instead.
 
 | Field | Value |
 |-------|-------|
-| Kind / derivation | `secure-enclave` / `ecdh-p256-hkdf-sha256-v1` |
+| Kind / derivation | `secure-enclave` / `ecdh-p256-hkdf-sha256-v2` from core 1.13, `-v1` before |
 | Enclave key | P-256, `kSecAttrTokenIDSecureEnclave`, data-protection keychain |
 | Agreement | ECDH, raw x coordinate (`kSecKeyAlgorithmECDHKeyExchangeStandard`) |
-| KDF | HKDF-SHA256, salt `silentsilo-dek-v1:{vault_uuid}`, info `silentsilo secure-enclave wrap key v1` |
+| Device secret (v2) | 32 random bytes drawn at enrolment, kept in the keychain item beside the enclave key ("this device only"), never written anywhere else |
+| KDF | HKDF-SHA256, salt `silentsilo-dek-v1:{vault_uuid}`; v2: input the shared secret then the device secret, info `silentsilo secure-enclave wrap key v2`; v1: the shared secret alone, info `silentsilo secure-enclave wrap key v1` |
 | Credential id | 16-byte keychain tag, then the 65-byte uncompressed ephemeral public key |
 | `public_key` | The enclave key's uncompressed point |
 
 Flow:
 
-1. **Enrollment**: generate the enclave key; generate an ephemeral P-256 pair in software; ECDH between the ephemeral private key and the enclave public key; HKDF the shared secret into `wrap_key`; keep the ephemeral public key in the credential id and discard its private half. One ceremony, no prompt: the enclave signs nothing here.
-2. **Unlock**: split the credential id, find the enclave key by its tag, hand the ephemeral public key to the enclave; ECDH with the enclave private key runs behind the Touch ID sheet; the same HKDF reproduces `wrap_key`.
+1. **Enrollment**: generate the enclave key; generate an ephemeral P-256 pair in software; ECDH between the ephemeral private key and the enclave public key; draw the device secret; HKDF the shared secret and the secret into `wrap_key`; store the point binding and the secret in one keychain item; keep the ephemeral public key in the credential id and discard its private half. One ceremony, no prompt: the enclave signs nothing here.
+2. **Unlock**: split the credential id, find the enclave key by its tag, read the keychain item beside it and check the point against its binding; hand the ephemeral public key to the enclave; ECDH with the enclave private key runs behind the Touch ID sheet; the same HKDF reproduces `wrap_key`, with the secret when the item holds one (64 bytes: v2) and without it when it holds only the binding (32 bytes: a v1 key).
 
-The ephemeral public key is stored in the clear, and that is fine:
-recovering the shared secret from it and the enclave's public half is the
-computational Diffie-Hellman problem, and the enclave key is the only thing
-that can compute it. The enclave's own public key goes into `public_key`.
+The ephemeral public key is stored in the clear, and against a classical
+computer that is fine: recovering the shared secret from it and the
+enclave's public half is the computational Diffie-Hellman problem, and the
+enclave key is the only thing that can compute it. Shor's algorithm solves
+that problem, so a large quantum computer and a copy of storage would give
+a v1 wrap key, and with it the DEK and the KEK. That is what the v2 device
+secret is for: it is in no copy of storage, so the agreement alone gives
+nothing. A v1 key keeps working; the app asks the person on the device that
+holds one to add a new key and remove the old one, and a rotation of the
+silo key afterwards closes what is written from then on. A copy of storage taken while a v1 envelope was in it stays as
+exposed as it was: the KEK never rotates (see the threat model above).
+
+The enclave's own public key goes into `public_key`.
 It is public by definition and a new one is made for every enrolment, so it
 links nothing across silos. The salt is the vault id, so two silos on
 one machine never share a wrap key. The agreement and the KDF are plain Rust
@@ -321,8 +331,8 @@ are in `FORMATS.md`, "The activity log".
 
 | Field | Value |
 |-------|-------|
-| Record | HPKE (RFC 9180) base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM; info `silentsilo audit v1`; AAD the writing device's id and the key id |
-| Log key | A random X25519 pair; the private half wrapped under `derive_key("silentsilo audit private key v1", wrap key)`, once per organisation key's wrap key, or under the content KEK on a personal silo |
+| Record | HPKE (RFC 9180) base mode, HKDF-SHA256, AES-256-GCM; KEM X-Wing (ML-KEM-768 with X25519, `0x647a`) for a personal log from core 1.13, DHKEM(X25519, HKDF-SHA256) for an organisation's and before; info `silentsilo audit v1`; AAD the writing device's id and the key id |
+| Log key | A random key pair of that KEM; the private half wrapped under `derive_key("silentsilo audit private key v1", wrap key)`, once per organisation key's wrap key, or under the content KEK on a personal silo |
 | Segment tag | Keyed BLAKE3 over the whole segment before the tag, key `derive_key("silentsilo audit segment v2", content KEK)`. From core 1.10 |
 | Policy | Sealed payload under the content KEK; `auth` is keyed BLAKE3 over its fields, key `derive_key("silentsilo audit policy auth v1", DEK)`. From core 1.10 |
 | Queue check | Keyed BLAKE3 over the pin and the kept policy in the silo folder, key `derive_key("silentsilo audit queue check v1", content KEK)`. From core 1.10 |
@@ -877,7 +887,7 @@ obtains a copy of the bucket, reads all of the following without any key:
 | `keys/content.kek` | When it was last written, which a rotation of the silo key does |
 | `keys/rotated/<fingerprint>.sealed` | That the silo key was rotated, and when |
 | `audit/<device>/<seq>.seg` | That the silo keeps an activity log, which device ids write to it, and per segment, in its header: the device id, the number, the hash of the one before, when it was closed to the millisecond, how many events it holds and the length of each. Each record names the 8-byte id of the key it was sealed to and its cipher suite. Not what the events are |
-| `audit/keys/<key id>.json` | The log's public key, its suite, when it was made, whether it is an organisation's or a personal log (`scope`), and on an organisation's the credential ids of the keys that read it (`by`) |
+| `audit/keys/<key id>.json` | The log's public key, its suite (X25519 or X-Wing), when it was made, whether it is an organisation's or a personal log (`scope`), and on an organisation's the credential ids of the keys that read it (`by`) |
 | `audit/policy.sealed` | That a policy exists, and when it changes; not what it says |
 
 None of this breaks the encryption, and none of it is unusual for a design
@@ -944,9 +954,33 @@ Zeroization is a hardening measure against memory disclosure, not a defence
 against code running as the user: see [Malware on the user's
 machine](#malware-on-the-users-machine).
 
+## Quantum computers
+
+A large quantum computer breaks P-256, X25519, Ed25519 and RSA (Shor) and
+halves the strength of symmetric keys (Grover). What matters here is a copy
+of storage taken today and opened later.
+
+| What | Algorithm | From a copy of storage |
+|------|-----------|------------------------|
+| File content, names, the index, records, snapshots, password entries | AES-256-GCM under keys from BLAKE3, HKDF and Argon2id | Closed: symmetric only |
+| Security key, Android Keystore, recovery code, unlock password | hmac-secret through BLAKE3, AES-256-GCM, Argon2id | Closed: symmetric only. A weak password is as guessable as ever |
+| Touch ID and Face ID keys enrolled from 1.13 (v2) | ECDH P-256 and a device secret, HKDF-SHA256 | Closed: the secret is not in storage |
+| Touch ID and Face ID keys enrolled before 1.13 (v1) | ECDH P-256, both points in the envelope | **Open**: wrap key, DEK, KEK. The app asks for a new key and for the old one to be removed |
+| A personal activity log from 1.13 | HPKE with X-Wing | Closed unless ML-KEM-768 and X25519 both fall |
+| An organisation's activity log, and personal records sealed before the move | HPKE with X25519 | **Open**: event names and labels, not content |
+| The inbox | ECDH P-256 to a key whose public half is only on the senders; ECDSA P-256 senders | Closed to reading: the public key is not in storage. A sender's key can be recovered from its signatures, but sealing an item still needs the inbox key |
+| TLS to S3, WebDAV, OneDrive, Dropbox, Google Drive | rustls with X25519MLKEM768 offered first (`prefer-post-quantum`, asserted by a test) | Closed when the server agrees to it; a server that does not falls back to X25519 |
+| SFTP | russh, `mlkem768x25519-sha256` first | As TLS |
+| The phone over QR on Windows | The operating system's tunnel, classical ECDH | A recording of that traffic could give the wrap key; not this code's |
+
+Signatures (inbox senders, release `minisign`, SSH keys) matter at the
+moment they are checked, not years later, and stay classical for now.
+
 ## Out of scope (v1)
 
-- Post-quantum algorithms
+- Post-quantum signatures, an organisation's log on X-Wing, and a KEK that
+  rotates, which is what would close a copy of storage taken while a v1
+  Touch ID or Face ID envelope was in it
 - Rotation without a security-key touch. Rotating asks for a touch from each
   credential carried through, which is what proves the person doing it still
   holds them.

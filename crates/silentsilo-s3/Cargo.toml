@@ -16,7 +16,10 @@ thiserror = { workspace = true }
 # The platform verifier for S3 and WebDAV alike, and the HTTP client that
 # hands it to the SDK on Android. All already in the tree through the SDK and
 # reqwest.
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# prefer-post-quantum puts the hybrid X25519MLKEM768 first for every rustls
+# client in the build (S3, WebDAV, the clouds); without it the SDK turns it
+# on for us, and nothing would say so if that changed.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
 rustls-platform-verifier = "0.7"
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }

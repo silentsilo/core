@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use silentsilo_crypto::{seal_with_key, unseal_with_key};
 use zeroize::Zeroizing;
 
-use crate::record::{KeyId, KeyPair, SUITE, key_id};
+use crate::record::{KeyId, KeyPair, SUITE, SUITE_HYBRID, key_id, suite_of_public};
 use crate::{AUDIT_PREFIX, AuditError};
 
 const KEY_VERSION: u32 = 1;
@@ -67,7 +67,7 @@ impl AuditKey {
         Self {
             version: KEY_VERSION,
             key_id: hex::encode(keys.id()),
-            suite: SUITE,
+            suite: keys.suite,
             public_key: hex::encode(&keys.public),
             scope,
             created_at,
@@ -78,6 +78,11 @@ impl AuditKey {
     pub fn public(&self) -> Result<Vec<u8>, AuditError> {
         let public = hex::decode(&self.public_key).map_err(|_| AuditError::BadKey)?;
         if hex::encode(key_id(&public)) != self.key_id {
+            return Err(AuditError::BadKey);
+        }
+        // The suite named and the key's length must agree, or a device
+        // would seal to a key under a suite it is not for.
+        if suite_of_public(&public) != Some(self.suite) {
             return Err(AuditError::BadKey);
         }
         Ok(public)
@@ -117,7 +122,7 @@ impl AuditKey {
         // Sealing does not bind which key this is: a wrapping copied from
         // another log key's entry opens too, and must not be taken as this
         // one's.
-        if crate::record::public_of(&private) != Some(self.public()?) {
+        if crate::record::public_of(self.suite, &private) != Some(self.public()?) {
             return Err(AuditError::BadKey);
         }
         Ok(private)
@@ -152,7 +157,7 @@ impl AuditKey {
         }
         // Sealing to a key meant for another suite would write records
         // nobody can open.
-        if key.suite != SUITE {
+        if key.suite != SUITE && key.suite != SUITE_HYBRID {
             return Err(AuditError::Newer("log key suite"));
         }
         key.public()?;

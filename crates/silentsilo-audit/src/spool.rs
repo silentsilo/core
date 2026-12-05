@@ -54,6 +54,9 @@ const RECORD_FRAME: usize = 4;
 
 pub const QUEUE_DIR: &str = "audit-queue";
 const KEY_FILE: &str = "key.json";
+/// Keys a personal log had before the one pinned, by id: its earlier
+/// records name them, and a silo with no copies has them nowhere else.
+const PREVIOUS_DIR: &str = "previous-keys";
 const POLICY_FILE: &str = "policy.json";
 
 /// How long opening waits for another holder. Every holder is local work,
@@ -217,6 +220,50 @@ pub fn start_silo_log(
     spool.apply_policy(&policy, &key, 0)?;
     spool.record(Event::new(codes::LOG_STARTED, now.saturating_mul(1000)))?;
     Ok((policy, key))
+}
+
+/// Moves a personal log still on the classic suite to a new key of the
+/// hybrid one: the same setting and retention, under a policy dated after
+/// `current`, wrapped under the content key like the first. `None` when
+/// there is nothing to move: an organisation's log, which every device pins
+/// for good, a log already hybrid, or a policy that is not the pinned one.
+///
+/// A release before 1.13 cannot read the new key; it goes on sealing to the
+/// pinned classic one, whose records every reader still opens, until it is
+/// updated and follows the newer policy like any personal log.
+pub fn move_silo_log_to_hybrid(
+    spool: &mut Spool,
+    content_key: &[u8; 32],
+    current: &AuditPolicy,
+    now: i64,
+) -> Result<Option<(AuditPolicy, AuditKey)>, SpoolError> {
+    let Some(pinned) = spool.pinned() else {
+        return Ok(None);
+    };
+    let classic = hex::decode(&pinned.public_key)
+        .ok()
+        .and_then(|public| crate::record::suite_of_public(&public))
+        == Some(crate::record::SUITE);
+    if pinned.scope != Scope::Silo
+        || !classic
+        || current.scope != Scope::Silo
+        || current.key_id != pinned.key_id
+    {
+        return Ok(None);
+    }
+    let keys = KeyPair::generate();
+    let mut key = AuditKey::new(&keys, Scope::Silo, now);
+    key.wrap_for(BY_SILO, &keys.private, content_key)?;
+    let policy = AuditPolicy::new(
+        current.enabled,
+        &keys.id(),
+        current.retention_days,
+        Scope::Silo,
+        current.next_changed_at(now),
+    );
+    // Checked at 0, as a choice made here: the pass publishes it.
+    spool.apply_policy(&policy, &key, 0)?;
+    Ok(Some((policy, key)))
 }
 
 /// Writes `bytes` to `path` whole or not at all.
@@ -520,6 +567,7 @@ impl Spool {
         // Another key's policy is not kept: it is not this device's log.
         // The key file is written before the pin that names it.
         if !matches!(read, PolicyRead::KeyChanged { .. }) {
+            self.keep_previous_key(&key.key_id)?;
             let kept = self.with_kept_ways(key)?;
             write_whole(&self.dir.join(KEY_FILE), &kept.to_json()?)?;
             self.write_kept_policy(policy)?;
@@ -557,6 +605,36 @@ impl Spool {
             }
             _ => Err(AuditError::BadKey.into()),
         }
+    }
+
+    /// Before the key file is written over with another key, keeps the one
+    /// it held, so the records sealed to it still open from this computer.
+    fn keep_previous_key(&self, next_id: &str) -> Result<(), SpoolError> {
+        let Ok(bytes) = fs::read(self.dir.join(KEY_FILE)) else {
+            return Ok(());
+        };
+        let Ok(old) = AuditKey::from_json(&bytes) else {
+            return Ok(());
+        };
+        if old.key_id == next_id || !old.key_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(());
+        }
+        let dir = self.dir.join(PREVIOUS_DIR);
+        fs::create_dir_all(&dir)?;
+        write_whole(&dir.join(format!("{}.json", old.key_id)), &bytes)?;
+        Ok(())
+    }
+
+    /// The keys this log had before the pinned one, as kept on this
+    /// computer. One that does not read is left out.
+    pub fn previous_keys(&self) -> Vec<AuditKey> {
+        let Ok(entries) = fs::read_dir(self.dir.join(PREVIOUS_DIR)) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(|entry| fs::read(entry.ok()?.path()).ok())
+            .filter_map(|bytes| AuditKey::from_json(&bytes).ok())
+            .collect()
     }
 
     /// `key` with every way in the copy on this computer has: one added
@@ -811,6 +889,100 @@ mod tests {
         let on = AuditPolicy::new(true, &keys.id(), None, Scope::Silo, 1);
         open(root, device).apply_policy(&on, &key, 10).unwrap();
         keys
+    }
+
+    /// A personal log as 1.9 to 1.12 left it: pinned to a classic key.
+    fn pinned_classic(root: &Path, device: Uuid, scope: Scope) -> (KeyPair, AuditPolicy) {
+        let keys = KeyPair::generate_classic();
+        let mut key = AuditKey::new(&keys, scope, 1);
+        key.wrap_for(crate::BY_SILO, &keys.private, &KEK).unwrap();
+        let on = AuditPolicy::new(true, &keys.id(), Some(30), scope, 1);
+        open(root, device).apply_policy(&on, &key, 10).unwrap();
+        (keys, on)
+    }
+
+    #[test]
+    fn a_classic_personal_log_moves_to_the_hybrid_suite_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = Uuid::new_v4();
+        let (classic, on) = pinned_classic(dir.path(), device, Scope::Silo);
+        let mut spool = open(dir.path(), device);
+        spool.record(Event::new(codes::UNLOCKED, 1)).unwrap();
+
+        let (policy, key) = move_silo_log_to_hybrid(&mut spool, &KEK, &on, 100)
+            .unwrap()
+            .expect("a classic personal log moves");
+        assert_eq!(key.suite, crate::SUITE_HYBRID);
+        assert_eq!(key.scope, Scope::Silo);
+        assert!(policy.enabled);
+        assert_eq!(policy.retention_days, Some(30), "the retention is kept");
+        assert!(policy.changed_at > on.changed_at, "dated after the old one");
+        assert_eq!(policy.key_id, key.key_id);
+        assert_eq!(spool.pinned().unwrap().key_id, key.key_id);
+        // Its private half opens under the content key, like the first.
+        assert!(key.unwrap_with(crate::BY_SILO, &KEK).is_ok());
+
+        // What follows is sealed to the hybrid key; what came before still
+        // opens with the classic one, which is kept beside the queue.
+        spool.record(Event::new(codes::LOCKED, 2)).unwrap();
+        let segment = spool.close(3).unwrap().unwrap();
+        let hybrid_private = key.unwrap_with(crate::BY_SILO, &KEK).unwrap();
+        let [before, after] = &segment.records[..] else {
+            panic!("two records");
+        };
+        assert!(open_event(&classic.private, device, before).is_ok());
+        assert!(open_event(&hybrid_private, device, after).is_ok());
+        assert!(open_event(&classic.private, device, after).is_err());
+        let previous = spool.previous_keys();
+        assert_eq!(previous.len(), 1);
+        assert_eq!(previous[0].key_id, hex::encode(classic.id()));
+        assert!(previous[0].unwrap_with(crate::BY_SILO, &KEK).is_ok());
+
+        // Moved once: the hybrid log is not moved again.
+        assert!(
+            move_silo_log_to_hybrid(&mut spool, &KEK, &policy, 200)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_organisation_log_or_another_policy_is_not_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = Uuid::new_v4();
+        let (_, on) = pinned_classic(dir.path(), device, Scope::Org);
+        let mut spool = open(dir.path(), device);
+        assert!(
+            move_silo_log_to_hybrid(&mut spool, &KEK, &on, 100)
+                .unwrap()
+                .is_none(),
+            "an organisation's key is pinned for good"
+        );
+
+        let other = tempfile::tempdir().unwrap();
+        let (_, on) = pinned_classic(other.path(), device, Scope::Silo);
+        let mut spool = open(other.path(), device);
+        let stranger = KeyPair::generate_classic();
+        let named_elsewhere = AuditPolicy::new(true, &stranger.id(), None, Scope::Silo, 5);
+        assert!(
+            move_silo_log_to_hybrid(&mut spool, &KEK, &named_elsewhere, 100)
+                .unwrap()
+                .is_none(),
+            "only the pinned log's own policy moves it"
+        );
+        assert!(
+            move_silo_log_to_hybrid(&mut spool, &KEK, &on, 100)
+                .unwrap()
+                .is_some()
+        );
+
+        let none = tempfile::tempdir().unwrap();
+        let mut spool = open(none.path(), device);
+        assert!(
+            move_silo_log_to_hybrid(&mut spool, &KEK, &on, 100)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

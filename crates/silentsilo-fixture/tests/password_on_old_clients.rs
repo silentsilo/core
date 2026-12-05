@@ -127,7 +127,7 @@ async fn core_1_0_0_leaves_the_password_alone_and_takes_nothing_for_a_key() {
     let keys = sync_old::fetch_key_envelopes(&*old).await.unwrap();
     assert_eq!(
         keys.len(),
-        3,
+        4,
         "1.0.0 took the password or its marker for a key"
     );
     assert!(sync_old::read_manifest(&*old).await.unwrap().is_some());
@@ -177,7 +177,7 @@ async fn core_1_6_1_leaves_the_password_alone_and_takes_nothing_for_a_key() {
     let keys = sync_old::fetch_key_envelopes(&*old).await.unwrap();
     assert_eq!(
         keys.len(),
-        3,
+        4,
         "1.6.1 took the password or its marker for a key"
     );
     assert!(sync_old::read_manifest(&*old).await.unwrap().is_some());
@@ -224,7 +224,7 @@ async fn core_1_10_0_leaves_the_password_alone_and_takes_nothing_for_a_key() {
     let keys = sync_old::fetch_key_envelopes(&*old).await.unwrap();
     assert_eq!(
         keys.len(),
-        3,
+        4,
         "1.10.0 took the password or its marker for a key"
     );
     assert!(sync_old::read_manifest(&*old).await.unwrap().is_some());
@@ -271,7 +271,7 @@ async fn core_1_10_4_leaves_the_password_alone_and_takes_nothing_for_a_key() {
     let keys = sync_old::fetch_key_envelopes(&*old).await.unwrap();
     assert_eq!(
         keys.len(),
-        3,
+        4,
         "1.10.4 took the password or its marker for a key"
     );
     assert!(sync_old::read_manifest(&*old).await.unwrap().is_some());
@@ -318,7 +318,7 @@ async fn core_1_11_8_leaves_the_password_alone_and_takes_nothing_for_a_key() {
     let keys = sync_old::fetch_key_envelopes(&*old).await.unwrap();
     assert_eq!(
         keys.len(),
-        3,
+        4,
         "1.11.8 took the password or its marker for a key"
     );
     assert!(sync_old::read_manifest(&*old).await.unwrap().is_some());

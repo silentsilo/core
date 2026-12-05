@@ -791,6 +791,189 @@ mod reading {
         out
     }
 
+    /// A personal log a release before 1.13 left on the classic suite: the
+    /// first pass of this build moves it to the hybrid one and spreads the
+    /// new key and policy to the copy, once; every event before and after
+    /// reads, through the copy and from this computer alone.
+    #[tokio::test]
+    async fn a_classic_personal_log_moves_to_hybrid_and_every_event_still_reads() {
+        use silentsilo_audit::{BY_SILO, SUITE, SUITE_HYBRID};
+        let a = tempfile::tempdir().unwrap();
+        let host = Copies(vec![copy(a.path())], true);
+        let device = Device::new(&host);
+        let id = device.silo.id;
+        let store = FolderStore::new(a.path().to_path_buf());
+
+        // As 1.12 left it: a classic key and a tagged policy, on the copy
+        // and pinned here, and one event sealed to that key.
+        let classic = KeyPair::generate_classic();
+        let mut key = AuditKey::new(&classic, Scope::Silo, 1);
+        key.wrap_for(BY_SILO, &classic.private, device.kek().as_bytes())
+            .unwrap();
+        let policy = AuditPolicy::new(true, &classic.id(), Some(90), Scope::Silo, 1)
+            .tagged(&device.policy_key());
+        silentsilo_sync::audit_log::write_audit_key(&store, &key)
+            .await
+            .unwrap();
+        silentsilo_sync::audit_log::write_audit_policy(&store, &device.kek(), &policy)
+            .await
+            .unwrap();
+        device
+            .spool()
+            .apply_stored_policy(&policy, &key, 1, true)
+            .unwrap();
+        device
+            .state
+            .audit_record(id, Event::new(codes::SECRET_COPIED, 1_000).on("e1", "Bank"))
+            .unwrap();
+
+        run_sync_pass(&device.state, &host, &device.silo)
+            .await
+            .unwrap();
+        let moved = policy_on(&device, &store).await;
+        assert_ne!(moved.key_id, hex::encode(classic.id()), "not moved");
+        assert!(
+            moved.is_authentic(&device.policy_key()),
+            "the move is tagged"
+        );
+        assert_eq!(moved.retention_days, Some(90));
+        assert!(moved.enabled);
+        let hybrid = silentsilo_sync::audit_log::read_audit_key(&store, &moved.key_id)
+            .await
+            .unwrap()
+            .expect("the hybrid key reached the copy");
+        assert_eq!(hybrid.suite, SUITE_HYBRID);
+        assert_eq!(device.spool().pinned().unwrap().key_id, moved.key_id);
+        // The classic key stays on the copy, for the records that name it.
+        assert!(
+            silentsilo_sync::audit_log::read_audit_key(&store, &hex::encode(classic.id()))
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        device
+            .state
+            .audit_record(
+                id,
+                Event::new(codes::FILE_OPENED, 2_000).on("f1", "Plan.pdf"),
+            )
+            .unwrap();
+        due_again(&device);
+        run_sync_pass(&device.state, &host, &device.silo)
+            .await
+            .unwrap();
+        assert_eq!(
+            policy_on(&device, &store).await.key_id,
+            moved.key_id,
+            "moved again"
+        );
+
+        // Storage holds records of both suites.
+        let mut suites = std::collections::BTreeSet::new();
+        for segment in segments_in(&store).await {
+            for record in &segment.records {
+                suites.insert(record[5..11].to_vec());
+            }
+        }
+        let as_bytes =
+            |suite: [u16; 3]| -> Vec<u8> { suite.iter().flat_map(|id| id.to_be_bytes()).collect() };
+        assert!(suites.contains(&as_bytes(SUITE)), "{suites:?}");
+        assert!(suites.contains(&as_bytes(SUITE_HYBRID)), "{suites:?}");
+
+        for read in [
+            read_audit_log(&device.state, &host, &device.silo, &Reader::Silo)
+                .await
+                .unwrap(),
+            // No copy at all: the classic key kept beside the queue.
+            read_audit_log_local(&device.state, &device.silo, &Reader::Silo).unwrap(),
+        ] {
+            let codes_read: Vec<u16> = read.entries.iter().map(|e| e.event.c).collect();
+            assert!(codes_read.contains(&codes::SECRET_COPIED), "{codes_read:?}");
+            assert!(codes_read.contains(&codes::FILE_OPENED), "{codes_read:?}");
+            assert_eq!(read.unreadable, 0);
+            assert!(read.devices.iter().all(|d| d.missing_events.is_empty()));
+        }
+    }
+
+    /// What the Mac test found: a silo with no copies has no pass, so its
+    /// classic personal log moves when it is opened. A copy added later gets
+    /// the classic key as well as the hybrid one, so another device reading
+    /// only the copy opens every record.
+    #[tokio::test]
+    async fn a_classic_log_with_no_copies_moves_when_opened_and_a_later_copy_gets_both_keys() {
+        use silentsilo_audit::{BY_SILO, SUITE, SUITE_HYBRID};
+        let none = Copies(Vec::new(), true);
+        let device = Device::new(&none);
+        let id = device.silo.id;
+
+        // As 1.12 left a silo with no copies: started locally, classic.
+        let classic = KeyPair::generate_classic();
+        let mut key = AuditKey::new(&classic, Scope::Silo, 1);
+        key.wrap_for(BY_SILO, &classic.private, device.kek().as_bytes())
+            .unwrap();
+        let policy = AuditPolicy::new(true, &classic.id(), None, Scope::Silo, 1);
+        device.spool().apply_policy(&policy, &key, 0).unwrap();
+        device
+            .state
+            .audit_record(id, Event::new(codes::SECRET_COPIED, 1_000).on("e1", "Bank"))
+            .unwrap();
+
+        device.state.start_audit_by_default(&none, id).unwrap();
+        let pinned = device.spool().pinned().cloned().unwrap();
+        assert_ne!(pinned.key_id, hex::encode(classic.id()), "not moved");
+        assert_eq!(pinned.public_key.len() / 2, 1216, "not hybrid");
+        // Opened again: nothing moves twice.
+        device.state.start_audit_by_default(&none, id).unwrap();
+        assert_eq!(device.spool().pinned().unwrap().key_id, pinned.key_id);
+
+        device
+            .state
+            .audit_record(
+                id,
+                Event::new(codes::FILE_OPENED, 2_000).on("f1", "Plan.pdf"),
+            )
+            .unwrap();
+        let alone = read_audit_log_local(&device.state, &device.silo, &Reader::Silo).unwrap();
+        let read: Vec<u16> = alone.entries.iter().map(|e| e.event.c).collect();
+        assert!(read.contains(&codes::SECRET_COPIED), "{read:?}");
+        assert!(read.contains(&codes::FILE_OPENED), "{read:?}");
+        assert_eq!(alone.unreadable, 0);
+
+        // A copy added later.
+        let a = tempfile::tempdir().unwrap();
+        let host = Copies(vec![copy(a.path())], true);
+        let store = FolderStore::new(a.path().to_path_buf());
+        run_sync_pass(&device.state, &host, &device.silo)
+            .await
+            .unwrap();
+        let mut suites = Vec::new();
+        for object in store.list("audit/keys/").await.unwrap() {
+            let held = AuditKey::from_json(&store.get(&object.key).await.unwrap()).unwrap();
+            suites.push(held.suite);
+        }
+        suites.sort();
+        assert_eq!(suites, vec![SUITE, SUITE_HYBRID], "the copy lacks a key");
+
+        // Another device that has only the copy opens every record in it.
+        let keys = silentsilo_sync::audit_log::read_silo_keys(&store, &device.kek())
+            .await
+            .unwrap();
+        let mut opened = Vec::new();
+        for segment in segments_in(&store).await {
+            for record in &segment.records {
+                let named = silentsilo_audit::record_key(record).unwrap();
+                let (_, private) = keys
+                    .iter()
+                    .find(|(id, _)| *id == named)
+                    .expect("a record names a key the copy does not hold");
+                opened.push(open_event(private, segment.device, record).unwrap().c);
+            }
+        }
+        assert!(opened.contains(&codes::SECRET_COPIED), "{opened:?}");
+        assert!(opened.contains(&codes::FILE_OPENED), "{opened:?}");
+    }
+
     #[tokio::test]
     async fn a_log_with_no_copies_reads_from_this_computer() {
         let host = Copies(Vec::new(), true);

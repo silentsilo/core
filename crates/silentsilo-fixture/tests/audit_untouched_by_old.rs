@@ -15,7 +15,7 @@ use uuid::Uuid;
 /// A storage folder with a log in it, and something each old routine
 /// deletes, so it is plain the routines ran.
 fn storage_with_a_log(root: &Path) -> Vec<(String, Vec<u8>)> {
-    let keys = KeyPair::generate();
+    let keys = KeyPair::generate_classic();
     let device = Uuid::new_v4();
     let record = seal_event(&keys.public, device, &Event::new(codes::UNLOCKED, 1)).unwrap();
     let segment = Segment {
