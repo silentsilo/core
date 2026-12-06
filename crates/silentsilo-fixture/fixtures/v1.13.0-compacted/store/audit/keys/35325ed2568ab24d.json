@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "key_id": "35325ed2568ab24d",
+  "suite": [
+    32,
+    1,
+    2
+  ],
+  "public_key": "9be25be390d56bed80d6dde2dda76773e41ec5cf33e13aa9f172d2ff9e817864",
+  "scope": "silo",
+  "created_at": 1789000000,
+  "wrapped": [
+    {
+      "by": "silo",
+      "sealed": "5353454101fb7fa7c4414f1424cdb5e468f0a1d710d1ebaee0348f045da01af2b5cedd9b948334d3d0e71e55255d2b07ef2090fdf4eca5850514bf808472b9da5d"
+    }
+  ]
+}

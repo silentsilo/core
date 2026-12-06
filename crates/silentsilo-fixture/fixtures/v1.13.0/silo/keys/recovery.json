@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "kdf": {
+    "algorithm": "argon2id",
+    "m_cost": 65536,
+    "t_cost": 3,
+    "p_cost": 1
+  },
+  "salt": "098e354464b2b1751487af34cfbf34aa",
+  "wrapped_dek": "53534541011f285abb24c43b7c316c933643ae16cc28882464f1a325af298712f2e9d5b2f4c5386ae0740850902c9641f6a208fb25447de114810b6bde03cea296",
+  "created_at": 1796514059,
+  "auth": "c25397bdd1f98b8041ac3f021c15b66c98a9b0efc1426e83f83b4fde3d7c3f9c",
+  "auth_dek": "f0316e6140a5c09fc4900421c3cabc3e8ff0d3050bac2f79e1d8eb7e2049c9d0"
+}

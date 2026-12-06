@@ -9,7 +9,7 @@ This repository has its own version line, separate from the desktop
 application's. A client pins a tag from here; the tag it pins is what its
 release notes should say.
 
-## [Unreleased] - post-quantum
+## [1.13.0] - post-quantum
 
 Two new values in existing formats, both of which every earlier release
 refuses by name or skips: the key envelope derivation
@@ -110,7 +110,8 @@ From the December 2026 audit. Each has a test that failed before the fix.
   reader counts X-Wing records as not opening with the log's key until they
   are updated.
 - The rich fixture carries a v2 Touch ID key and a log moved to X-Wing; the
-  committed fixtures read as before.
+  committed fixtures read as before. Committed as the `v1.13.0` pair and its
+  compacted twin, the fixtures of this format era.
 - Every reader since 1.10.1 opens a `.silopwd` sealed at 256 MiB, since the
   parameters are in its header (`silopwd_on_old_clients.rs`). An earlier
   release reads the password as typed, so it opens an export from 1.13 only

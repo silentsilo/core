@@ -1146,6 +1146,18 @@ storage half with the password too. Their `expected.txt` reads the same as
 golden bytes here; `tests/password_on_old_clients.rs` has 1.10.4 and 1.11.8
 follow a marker that carries one.
 
+`v1.13.0` and its twin are the first with the post-quantum changes: the
+same corpus, plus a Face ID key enrolled with `ecdh-p256-hkdf-sha256-v2` and
+its published envelope (its wrap key fixed like the others), and a personal
+activity log moved to X-Wing: the X25519 key and the X-Wing key, a policy
+naming the second, and a segment sealed to each. `tests/unlock_paths.rs`
+opens the silo with the v2 key; `tests/read_by_1_10_0.rs` reads them with
+core 1.10.0's code, which fetches the v2 envelope like any other. That no
+older release offers it is `touch_id_v2_on_old_clients.rs`, and what they
+make of the X-Wing log is `audit_hybrid_on_old_clients.rs`.
+Their `expected.txt` reads like `v1.12.0`'s apart from the log's two later
+events and second key.
+
 `fixtures/SHA256SUMS` pins every byte of every fixture
 (`tests/fixture_sums.rs`, or `sha256sum -c` in that folder). A new fixture
 directory appends its lines, printed by `cargo run -p silentsilo-fixture --

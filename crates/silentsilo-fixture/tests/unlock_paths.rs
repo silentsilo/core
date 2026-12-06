@@ -42,6 +42,14 @@ fn name(dir: &Path) -> String {
     dir.file_name().unwrap().to_string_lossy().to_string()
 }
 
+/// The release a fixture is named for, as (major, minor, patch).
+fn era(dir: &Path) -> (u32, u32, u32) {
+    let name = name(dir);
+    let version = name.trim_start_matches('v').trim_end_matches("-compacted");
+    let parts: Vec<u32> = version.split('.').map(|p| p.parse().unwrap()).collect();
+    (parts[0], parts[1], parts[2])
+}
+
 /// `expected.txt` without what the silo folder does not answer for: the
 /// op count (compaction prunes the store, not the local log) and the
 /// activity log, which lives in storage.
@@ -139,15 +147,20 @@ fn every_enrolled_key_opens_the_silo_with_its_fixed_wrap_key() {
         let keys = silentsilo_vault::load_fido_keys(&silo)
             .unwrap_or_else(|e| panic!("{name}: keys/fido.json no longer loads: {e}"));
         let kinds: Vec<&str> = keys.active().map(|k| k.kind.as_str()).collect();
-        assert_eq!(
-            kinds,
-            [
-                silentsilo_vault::KIND_FIDO2,
-                silentsilo_vault::KIND_SECURE_ENCLAVE,
-                silentsilo_vault::KIND_ANDROID_KEYSTORE
-            ],
-            "{name}"
-        );
+        let mut expected = vec![
+            silentsilo_vault::KIND_FIDO2,
+            silentsilo_vault::KIND_SECURE_ENCLAVE,
+            silentsilo_vault::KIND_ANDROID_KEYSTORE,
+        ];
+        // From 1.13.0 the corpus also holds a Face ID key on the v2 derivation.
+        if era(&dir) >= (1, 13, 0) {
+            expected.push(silentsilo_vault::KIND_SECURE_ENCLAVE);
+            let v2 = keys
+                .active()
+                .filter(|k| k.derivation == silentsilo_vault::DERIVATION_ECDH_P256_V2);
+            assert_eq!(v2.count(), 1, "{name}: no key on the v2 derivation");
+        }
+        assert_eq!(kinds, expected, "{name}");
         let unconfirmed: Vec<&str> = keys
             .keys
             .iter()
