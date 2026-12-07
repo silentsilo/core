@@ -43,7 +43,9 @@ files, the trash to one side, the passwords as CSV, the attachments and a
 personal activity log, if the silo keeps one. No interface, no security key,
 one source that builds on Windows, Linux and macOS. It asks for the code
 without showing it, or reads it from standard input. A silo with an unlock
-password opens with that too, with `--password`. `--help` has the rest.
+password opens with that too, with `--password`. `--help` has the rest. It writes
+each file as it is now; earlier versions, under `versions/` in storage, stay
+there.
 
 Binaries for all three ship with every desktop release, on the
 [silentsilo/desktop releases page](https://github.com/silentsilo/desktop/releases),

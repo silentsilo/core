@@ -38,6 +38,7 @@ pub use key_sync::{
     revocation_marks_proven, revoked_at,
 };
 pub mod unlock_password;
+pub mod versions;
 
 /// Where operation objects live inside the vault prefix.
 pub const OPS_PREFIX: &str = "ops/";
@@ -1040,8 +1041,9 @@ pub struct SeedOutcome {
 /// Everything a silo keeps in its storage, in the order it is worth
 /// copying: content and records first, the manifest last, so an interrupted
 /// copy never looks like a silo that lost its history.
-const SEED_PREFIXES: [&str; 5] = [
+const SEED_PREFIXES: [&str; 6] = [
     BLOBS_PREFIX,
+    versions::VERSIONS_PREFIX,
     OPS_PREFIX,
     SNAPSHOTS_PREFIX,
     KEYS_PREFIX,
@@ -1249,14 +1251,18 @@ async fn seed(
         // and a size check would skip the one write that matters.
         // The activity log is written once and never again: a segment the
         // destination holds stays as it is, whichever side the seed trusts.
-        if entry.key.starts_with(silentsilo_audit::AUDIT_PREFIX)
+        // So is a version policy: the next pass keeps the newest of the two.
+        if (entry.key.starts_with(silentsilo_audit::AUDIT_PREFIX)
+            || entry.key == versions::POLICY_KEY)
             && to.head(&entry.key).await?.is_some()
         {
             outcome.skipped += 1;
             reporter.finish_object();
             continue;
         }
-        if entry.key.starts_with(BLOBS_PREFIX) && to.head(&entry.key).await? == Some(entry.size) {
+        if (entry.key.starts_with(BLOBS_PREFIX) || entry.key.starts_with(versions::VERSIONS_PREFIX))
+            && to.head(&entry.key).await? == Some(entry.size)
+        {
             outcome.skipped += 1;
             reporter.finish_object();
             continue;
@@ -1300,6 +1306,7 @@ async fn seed(
                 // A blob that is not the one its name says would replace
                 // whatever the destination holds under that name.
                 if let Some(blob_id) = blob_id_from_key(&entry.key)
+                    .or_else(|| versions::version_id_from_key(&entry.key))
                     && let Err(e) = check_blob_header(&staged, blob_id)
                 {
                     outcome.failed.push((entry.key.clone(), e.to_string()));
@@ -2293,7 +2300,12 @@ pub async fn sweep_orphan_blobs(
 /// Where this app writes objects large enough to go up in parts. Listed one
 /// by one rather than swept from the root, so a bucket shared with other
 /// software never has its uploads touched, even with no prefix set.
-const LARGE_OBJECT_PREFIXES: [&str; 3] = [BLOBS_PREFIX, SNAPSHOTS_PREFIX, "inbox/"];
+const LARGE_OBJECT_PREFIXES: [&str; 4] = [
+    BLOBS_PREFIX,
+    SNAPSHOTS_PREFIX,
+    "inbox/",
+    versions::VERSIONS_PREFIX,
+];
 
 /// Aborts the unfinished uploads a killed process left under this silo's
 /// prefixes, once they are older than `older_than`, and returns how many

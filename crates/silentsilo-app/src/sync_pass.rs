@@ -2148,6 +2148,17 @@ async fn pass(
     // Copies panel says so instead of the sweep pretending to run.
     let mut blobs_restored = 0;
     if view_complete {
+        // A policy set here reaches every copy on the next pass rather than
+        // the next sweep, a day away.
+        let unsent = {
+            let sessions = state.sessions.lock().map_err(|e| e.to_string())?;
+            sessions
+                .get(&silo.id)
+                .is_some_and(crate::versions::policy_unsent)
+        };
+        if unsent {
+            crate::versions::settle_policy(state, host, silo, &reachable, true).await;
+        }
         for target in targets.iter().filter(|t| t.role.allows_delete()) {
             blobs_restored +=
                 run_blob_sweep(state, host, silo, (target.id, &*target.store), &reachable).await?;
@@ -2650,6 +2661,10 @@ async fn run_blob_sweep(
         );
     }
 
+    // Earlier versions first: one is copied from `blobs/` before the sweep
+    // below may delete it there.
+    keep_earlier_versions(state, host, silo, (target, store), &referenced, now).await;
+
     // Only a candidate past its grace may go on this sweep.
     let due: std::collections::HashSet<Uuid> = first_seen
         .iter()
@@ -2692,6 +2707,78 @@ async fn run_blob_sweep(
     let _ = silentsilo_vfs::snapshot::set_gc_first_seen(&mut session.conn, target, &seen);
     let _ = silentsilo_vfs::snapshot::record_sweep(&session.conn, target, now);
     Ok(restored)
+}
+
+/// Brings one copy's `versions/` in line with the silo's policy: the
+/// newest earlier versions of each file are copied there, and a version no
+/// longer wanted goes after the same grace as a blob. Content still
+/// referenced (a conflict copy holds an edit that lost) is never counted as
+/// a version. Housekeeping: failures are reported and the sweep carries on.
+async fn keep_earlier_versions(
+    state: &AppState,
+    host: &dyn Host,
+    silo: &SiloEntry,
+    target: (Uuid, &dyn ObjectStore),
+    referenced: &std::collections::HashSet<Uuid>,
+    now: i64,
+) {
+    let (target, store) = target;
+    let policy = crate::versions::settle_policy(state, host, silo, &[(target, store)], false).await;
+    let newer_than = policy.and_then(|p| p.newer_than(now));
+    let plan = {
+        let Ok(sessions) = state.sessions.lock() else {
+            return;
+        };
+        let Some(session) = sessions.get(&silo.id) else {
+            return;
+        };
+        let (Ok(wanted), Ok(first_seen)) = (
+            silentsilo_vfs::versions::versions_to_keep(
+                &session.conn,
+                silentsilo_vfs::versions::VERSIONS_KEPT,
+                newer_than,
+            ),
+            silentsilo_vfs::snapshot::version_gc_first_seen(&session.conn, target),
+        ) else {
+            return;
+        };
+        let wanted: std::collections::HashSet<Uuid> =
+            wanted.difference(referenced).copied().collect();
+        (wanted, first_seen)
+    };
+    let (wanted, first_seen) = plan;
+    let due: std::collections::HashSet<Uuid> = first_seen
+        .iter()
+        .filter(|(_, seen)| now - **seen >= BLOB_SWEEP_GRACE_SECS)
+        .map(|(id, _)| *id)
+        .collect();
+
+    let outcome = match sync::versions::keep_versions(store, &silo.path, &wanted, &due).await {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            host.warn("versions", &format!("earlier versions not kept: {e}"));
+            return;
+        }
+    };
+    for (id, e) in &outcome.failed {
+        host.warn("versions", &format!("version {id}: {e}"));
+    }
+
+    let Ok(mut sessions) = state.sessions.lock() else {
+        return;
+    };
+    let Some(session) = sessions.get_mut(&silo.id) else {
+        return;
+    };
+    let gone: std::collections::HashSet<Uuid> = outcome.deleted.iter().copied().collect();
+    let seen = outcome
+        .candidates
+        .iter()
+        .filter(|id| !gone.contains(id))
+        .map(|id| (*id, first_seen.get(id).copied().unwrap_or(now)))
+        .collect();
+    let _ = silentsilo_vfs::snapshot::set_version_gc_first_seen(&mut session.conn, target, &seen);
+    crate::versions::record_bytes_held(session, target, outcome.bytes_held());
 }
 
 /// A client runs the pass on a spawned task, so its future has to be `Send`.
@@ -2805,10 +2892,10 @@ mod tests {
         let sweep = || run_blob_sweep(&state, &Quiet, &silo, (id, &store), &all);
 
         sweep().await.unwrap();
-        // One request per prefix: blobs/, snapshots/, inbox/.
-        assert_eq!(aborts.load(Ordering::SeqCst), 3);
+        // One request per prefix: blobs/, snapshots/, inbox/, versions/.
+        assert_eq!(aborts.load(Ordering::SeqCst), 4);
         sweep().await.unwrap();
-        assert_eq!(aborts.load(Ordering::SeqCst), 3, "swept twice a day");
+        assert_eq!(aborts.load(Ordering::SeqCst), 4, "swept twice a day");
 
         state.sessions.lock().unwrap()[&silo.id]
             .conn
@@ -2818,6 +2905,6 @@ mod tests {
             )
             .unwrap();
         sweep().await.unwrap();
-        assert_eq!(aborts.load(Ordering::SeqCst), 6);
+        assert_eq!(aborts.load(Ordering::SeqCst), 8);
     }
 }

@@ -897,6 +897,8 @@ obtains a copy of the bucket, reads all of the following without any key:
 | `audit/<device>/<seq>.seg` | That the silo keeps an activity log, which device ids write to it, and per segment, in its header: the device id, the number, the hash of the one before, when it was closed to the millisecond, how many events it holds and the length of each. Each record names the 8-byte id of the key it was sealed to and its cipher suite. Not what the events are |
 | `audit/keys/<key id>.json` | The log's public key, its suite (X25519 or X-Wing), when it was made, whether it is an organisation's or a personal log (`scope`), and on an organisation's the credential ids of the keys that read it (`by`) |
 | `audit/policy.sealed` | That a policy exists, and when it changes; not what it says |
+| `versions/<uuid>.sslo` | An earlier version of a file, the same blob that was under `blobs/`: how many earlier versions are kept and the size of each, for as long as the silo keeps them. Its header carries the file id, which links it to the file's other versions |
+| `versions/policy.sealed` | That the silo has a policy for earlier versions, and when it changes; not the age limit it sets |
 
 None of this breaks the encryption, and none of it is unusual for a design
 that stores one object per change. It is listed because "the provider sees

@@ -564,6 +564,44 @@ impl<'a> Vfs<'a> {
         self.get_file(id)
     }
 
+    /// Gives a file new content, wherever it is and whatever it is called:
+    /// what restoring an earlier version does. The content is a fresh blob
+    /// the caller encrypted; reusing an earlier version's blob would make
+    /// A→B→A look like an edit made on stale content on every device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_content(
+        &self,
+        file_id: Uuid,
+        blob_id: Uuid,
+        size_bytes: i64,
+        content_hash: &str,
+        mime_type: Option<&str>,
+        blob_key: &str,
+    ) -> CoreResult<FileEntry> {
+        let current = self.get_file(file_id)?;
+        if current.blob_id == blob_id {
+            return Err(CoreError::Invalid(
+                "the new content must be a blob of its own".into(),
+            ));
+        }
+        let tx = self.begin()?;
+        crate::oplog::emit(
+            self.conn(),
+            crate::oplog::VaultOp::ReplaceFileContent {
+                id: file_id,
+                blob_id,
+                size_bytes,
+                content_hash: content_hash.to_string(),
+                mime_type: mime_type.map(str::to_string),
+                blob_key: blob_key.to_string(),
+                replaces: Some(current.blob_id),
+            },
+        )?;
+        bump_revision(self.conn()).map_err(|e| CoreError::Database(e.to_string()))?;
+        Self::commit(tx)?;
+        self.get_file(file_id)
+    }
+
     /// The live file whose current content is `blob_id`, if any: what a
     /// transfer of that blob is called on screen.
     pub fn file_for_blob(&self, blob_id: Uuid) -> CoreResult<Option<(Uuid, String)>> {
@@ -4465,5 +4503,132 @@ mod tests {
 
         assert!(vfs.search_entries("", 50).unwrap().is_empty());
         assert!(vfs.search_entries("   ", 50).unwrap().is_empty());
+    }
+
+    /// A file uploaded `edits + 1` times under one name: the blob of each
+    /// version, oldest first.
+    fn edited(vfs: &Vfs, edits: usize) -> (Uuid, Vec<Uuid>) {
+        edited_named(vfs, "notes.txt", edits)
+    }
+
+    #[test]
+    fn a_files_versions_come_current_first_then_newest_first() {
+        let (_dir, session) = new_session();
+        let vfs = Vfs::new(&session);
+        let (id, blobs) = edited(&vfs, 3);
+        let versions = crate::versions::file_versions(&session.conn, id).unwrap();
+        let order: Vec<Uuid> = versions.iter().map(|v| v.blob_id).collect();
+        let mut expected = blobs.clone();
+        expected.reverse();
+        assert_eq!(order, expected);
+        assert!(versions[0].current);
+        assert!(versions[1..].iter().all(|v| !v.current));
+        assert_eq!(versions[0].size_bytes, 4);
+        assert!(
+            crate::versions::file_versions(&session.conn, Uuid::new_v4())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_newest_earlier_versions_are_kept_and_never_the_current_one() {
+        use crate::versions::{VERSIONS_KEPT, versions_to_keep};
+        use std::collections::HashSet;
+        let (_dir, session) = new_session();
+        let vfs = Vfs::new(&session);
+        let (_, blobs) = edited(&vfs, VERSIONS_KEPT + 2);
+        let (_, other) = edited_named(&vfs, "other.txt", 1);
+        let kept = versions_to_keep(&session.conn, VERSIONS_KEPT, None).unwrap();
+
+        let current = *blobs.last().unwrap();
+        assert!(!kept.contains(&current));
+        let earlier = &blobs[..blobs.len() - 1];
+        let newest: HashSet<Uuid> = earlier.iter().rev().take(VERSIONS_KEPT).copied().collect();
+        assert!(newest.is_subset(&kept));
+        assert!(!kept.contains(&earlier[0]), "the oldest is past the limit");
+        assert!(!kept.contains(&earlier[1]), "the oldest is past the limit");
+        assert!(kept.contains(&other[0]), "counted per file");
+        assert_eq!(kept.len(), VERSIONS_KEPT + 1);
+    }
+
+    #[test]
+    fn an_age_limit_leaves_out_what_is_older_and_never_makes_room_for_more() {
+        use crate::versions::versions_to_keep;
+        let (_dir, session) = new_session();
+        let vfs = Vfs::new(&session);
+        let (_, blobs) = edited(&vfs, 3);
+        let all = versions_to_keep(&session.conn, 10, Some(0)).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(
+            versions_to_keep(&session.conn, 10, Some(i64::MAX))
+                .unwrap()
+                .is_empty()
+        );
+        // Two kept by count; the age limit never reaches past them.
+        let two = versions_to_keep(&session.conn, 2, Some(0)).unwrap();
+        assert_eq!(two, blobs[1..3].iter().copied().collect());
+    }
+
+    #[test]
+    fn restoring_writes_new_content_on_top_and_keeps_every_version() {
+        use crate::versions::{file_versions, versions_to_keep};
+        let (_dir, session) = new_session();
+        let vfs = Vfs::new(&session);
+        let (id, blobs) = edited(&vfs, 2);
+        let restored = Uuid::new_v4();
+        vfs.rename_file(id, "renamed.txt").unwrap();
+        let file = vfs
+            .replace_content(id, restored, 1, "h", None, "k")
+            .unwrap();
+        assert_eq!(file.blob_id, restored);
+        assert_eq!(
+            file.name, "renamed.txt",
+            "restoring does not move or rename"
+        );
+        let versions = file_versions(&session.conn, id).unwrap();
+        assert_eq!(versions.len(), 4);
+        assert_eq!(versions[0].blob_id, restored);
+        let kept = versions_to_keep(&session.conn, 10, None).unwrap();
+        assert_eq!(kept, blobs.iter().copied().collect());
+        assert!(
+            vfs.replace_content(id, restored, 1, "h", None, "k")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_purged_file_keeps_no_versions() {
+        use crate::versions::versions_to_keep;
+        let (_dir, session) = new_session();
+        let vfs = Vfs::new(&session);
+        let (id, _) = edited(&vfs, 2);
+        vfs.trash_file(id).unwrap();
+        assert_eq!(
+            versions_to_keep(&session.conn, 10, None).unwrap().len(),
+            2,
+            "the trash keeps them: a restore brings the file back whole"
+        );
+        vfs.purge_items(&[id]).unwrap();
+        assert!(
+            versions_to_keep(&session.conn, 10, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    fn edited_named(vfs: &Vfs, name: &str, edits: usize) -> (Uuid, Vec<Uuid>) {
+        let root = vfs.root_folder_id().unwrap();
+        let mut blobs = Vec::new();
+        let mut id = Uuid::nil();
+        for i in 0..=edits {
+            let blob = Uuid::new_v4();
+            id = vfs
+                .add_file(root, name, blob, i as i64 + 1, "h", None, "k")
+                .unwrap()
+                .id;
+            blobs.push(blob);
+        }
+        (id, blobs)
     }
 }

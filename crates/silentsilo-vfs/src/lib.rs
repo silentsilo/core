@@ -8,6 +8,7 @@ pub mod oplog;
 mod ops;
 mod schema;
 pub mod snapshot;
+pub mod versions;
 
 pub use activity::{ActivityEntry, ActivityPage};
 pub use digest::{digest, digest_difference};

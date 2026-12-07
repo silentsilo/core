@@ -1,0 +1,314 @@
+//! Earlier versions of files, kept in storage under `versions/`.
+//!
+//! When an edit replaces a file's content, the old blob stops being
+//! referenced and the blob sweep deletes it from `blobs/` after its grace.
+//! A copy of it under `versions/<blob_id>.sslo` survives that: same id, same
+//! bytes, so its header and AAD stay valid and the key in `content_versions`
+//! still opens it. No release before this one lists the root of a copy, so
+//! none of them reads, sweeps or seeds `versions/`
+//! (`silentsilo-fixture/tests/versions_untouched_by_old.rs`).
+//!
+//! Which versions to keep is the vfs's answer (`silentsilo_vfs::versions`);
+//! this module moves the bytes and holds the silo's policy.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use silentsilo_crypto::{ContentKek, MasterDek, seal_with_key, unseal_with_key};
+use silentsilo_store::ObjectStore;
+use uuid::Uuid;
+
+use crate::{SyncError, blob_key, check_blob_header, fetch_small};
+
+/// Where earlier versions live, at the root of a copy.
+pub const VERSIONS_PREFIX: &str = "versions/";
+
+/// The silo's policy for earlier versions, sealed under the content KEK.
+pub const POLICY_KEY: &str = "versions/policy.sealed";
+
+/// How many versions one sweep copies or deletes per copy, so a first
+/// sweep over a silo with years of edits does not run for an hour.
+pub const VERSIONS_PER_SWEEP: usize = 200;
+
+pub fn version_key(blob_id: Uuid) -> String {
+    format!("{VERSIONS_PREFIX}{blob_id}.sslo")
+}
+
+/// The blob a key under `versions/` holds, or `None` for anything else
+/// there (the policy, a temporary file, a folder).
+pub fn version_id_from_key(key: &str) -> Option<Uuid> {
+    Uuid::parse_str(key.strip_prefix(VERSIONS_PREFIX)?.strip_suffix(".sslo")?).ok()
+}
+
+/// What [`keep_versions`] did to one copy.
+#[derive(Debug, Default, Clone)]
+pub struct KeepOutcome {
+    /// Every version the copy holds, with its size: what the listing found
+    /// and what this sweep copied there.
+    pub listed: HashMap<Uuid, i64>,
+    pub copied: Vec<Uuid>,
+    /// Wanted, and neither this device nor the copy's `blobs/` had it: an
+    /// edit whose old content was swept before any device of this version
+    /// saw it.
+    pub unavailable: Vec<Uuid>,
+    /// Held and no longer wanted; deleted once past the caller's grace.
+    pub candidates: Vec<Uuid>,
+    pub deleted: Vec<Uuid>,
+    pub failed: Vec<(Uuid, String)>,
+}
+
+impl KeepOutcome {
+    /// What the versions on this copy take, after this sweep.
+    pub fn bytes_held(&self) -> u64 {
+        let gone: HashSet<&Uuid> = self.deleted.iter().collect();
+        self.listed
+            .iter()
+            .filter(|(id, _)| !gone.contains(id))
+            .map(|(_, size)| (*size).max(0) as u64)
+            .sum()
+    }
+}
+
+/// Brings one copy's `versions/` in line with `wanted`: copies what is
+/// missing, from this device's cache when it has the blob and otherwise
+/// within the copy, from `blobs/`; deletes what is not wanted and is in
+/// `due` (the caller's candidates past their grace). Never deletes a wanted
+/// version, and never touches `blobs/`.
+pub async fn keep_versions(
+    store: &dyn ObjectStore,
+    vault_root: &Path,
+    wanted: &HashSet<Uuid>,
+    due: &HashSet<Uuid>,
+) -> Result<KeepOutcome, SyncError> {
+    let mut outcome = KeepOutcome::default();
+    for entry in store.list(VERSIONS_PREFIX).await? {
+        if let Some(id) = version_id_from_key(&entry.key) {
+            outcome.listed.insert(id, entry.size);
+        }
+    }
+
+    let mut missing: Vec<Uuid> = wanted
+        .iter()
+        .filter(|id| !outcome.listed.contains_key(id))
+        .copied()
+        .collect();
+    missing.sort();
+    let mut copied_sizes = Vec::new();
+    for id in missing.into_iter().take(VERSIONS_PER_SWEEP) {
+        let local = vault_root.join("blobs").join(format!("{id}.sslo"));
+        let result = if local.is_file() && check_blob_header(&local, id).is_ok() {
+            let size = std::fs::metadata(&local).map_or(0, |m| m.len() as i64);
+            store
+                .put_from_file(&version_key(id), &local)
+                .await
+                .map(|()| size)
+        } else {
+            match store.head(&blob_key(id)).await {
+                Ok(Some(size)) => store
+                    .copy(&blob_key(id), &version_key(id))
+                    .await
+                    .map(|()| size),
+                Ok(None) => {
+                    outcome.unavailable.push(id);
+                    continue;
+                }
+                Err(e) => Err(e),
+            }
+        };
+        match result {
+            Ok(size) => {
+                outcome.copied.push(id);
+                copied_sizes.push((id, size));
+            }
+            Err(e) => outcome.failed.push((id, e.to_string())),
+        }
+    }
+
+    let mut unwanted: Vec<Uuid> = outcome
+        .listed
+        .keys()
+        .filter(|id| !wanted.contains(id))
+        .copied()
+        .collect();
+    unwanted.sort();
+    let mut deletes = 0;
+    for id in unwanted {
+        outcome.candidates.push(id);
+        if !due.contains(&id) || deletes >= VERSIONS_PER_SWEEP {
+            continue;
+        }
+        deletes += 1;
+        match store.delete(&version_key(id)).await {
+            Ok(()) => outcome.deleted.push(id),
+            Err(e) => outcome.failed.push((id, e.to_string())),
+        }
+    }
+    outcome.listed.extend(copied_sizes);
+    Ok(outcome)
+}
+
+/// One version's bytes into `dest`, from the first copy that has them:
+/// `versions/` first, then `blobs/` (a version not yet swept, or the
+/// current content). Checked to be that blob before it is kept; the caller
+/// opens it with the key from `content_versions`, which authenticates it.
+pub async fn fetch_version_to_file(
+    stores: &[&dyn ObjectStore],
+    blob_id: Uuid,
+    dest: &Path,
+) -> Result<(), SyncError> {
+    let mut last = SyncError::Storage(format!("no copy holds version {blob_id}"));
+    for store in stores {
+        for key in [version_key(blob_id), blob_key(blob_id)] {
+            match store.get_to_file(&key, dest).await {
+                Ok(()) => match check_blob_header(dest, blob_id) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => last = e,
+                },
+                Err(e) => last = e.into(),
+            }
+        }
+    }
+    let _ = std::fs::remove_file(dest);
+    Err(last)
+}
+
+// ── The policy ──────────────────────────────────────────────────────────
+
+const POLICY_VERSION: u16 = 1;
+const POLICY_KIND: &str = "versions-policy";
+
+/// How far past a device's clock a policy may say it changed, in seconds:
+/// the newest policy wins, and one dated far ahead would win for good.
+pub const MAX_POLICY_AHEAD_SECS: i64 = 86_400;
+
+/// The silo's choice for earlier versions, the same on every device. With
+/// none, or one that does not check, a device keeps versions with no age
+/// limit: the direction that never deletes what another device keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionsPolicy {
+    /// Always [`POLICY_KIND`]: another object sealed under the same key,
+    /// moved here, does not parse as a policy.
+    kind: String,
+    version: u16,
+    /// Versions older than this many days go; `None` keeps them.
+    pub max_age_days: Option<u32>,
+    /// Seconds. The newest believable policy wins across copies.
+    pub changed_at: i64,
+    /// A tag over the fields above under a key derived from the vault DEK,
+    /// hex, so whoever held the silo before a key rotation cannot write one.
+    auth: String,
+}
+
+fn policy_key(dek: &MasterDek) -> [u8; 32] {
+    blake3::derive_key("silentsilo versions policy auth v1", dek.as_bytes())
+}
+
+impl VersionsPolicy {
+    pub fn new(max_age_days: Option<u32>, changed_at: i64, dek: &MasterDek) -> Self {
+        let mut policy = Self {
+            kind: POLICY_KIND.into(),
+            version: POLICY_VERSION,
+            max_age_days,
+            changed_at,
+            auth: String::new(),
+        };
+        policy.auth = policy.tag(dek);
+        policy
+    }
+
+    fn tag(&self, dek: &MasterDek) -> String {
+        let mut body = b"silentsilo versions policy\0".to_vec();
+        body.extend_from_slice(&self.version.to_be_bytes());
+        match self.max_age_days {
+            Some(days) => {
+                body.push(1);
+                body.extend_from_slice(&days.to_be_bytes());
+            }
+            None => body.push(0),
+        }
+        body.extend_from_slice(&self.changed_at.to_be_bytes());
+        hex::encode(blake3::keyed_hash(&policy_key(dek), &body).as_bytes())
+    }
+
+    /// Whether a holder of the current DEK wrote it, this build reads it, and
+    /// its date is believable at `now`.
+    pub fn checks(&self, dek: &MasterDek, now: i64) -> bool {
+        let expected = self.tag(dek);
+        self.kind == POLICY_KIND
+            && self.version == POLICY_VERSION
+            && self.auth.len() == expected.len()
+            && self
+                .auth
+                .bytes()
+                .zip(expected.bytes())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                == 0
+            && self.changed_at <= now.saturating_add(MAX_POLICY_AHEAD_SECS)
+    }
+
+    /// As this device remembers it locally.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    pub fn from_json(raw: &str) -> Option<Self> {
+        serde_json::from_str(raw).ok()
+    }
+
+    /// The same choice and date, tagged under `dek`: after a rotation, what
+    /// this device held under the old key, so the choice survives it.
+    pub fn retagged(&self, dek: &MasterDek) -> Self {
+        Self::new(self.max_age_days, self.changed_at, dek)
+    }
+
+    /// The age limit as a lower bound on `content_versions.at`, at `now`.
+    pub fn newer_than(&self, now: i64) -> Option<i64> {
+        self.max_age_days
+            .map(|days| now.saturating_sub(i64::from(days) * 86_400))
+    }
+
+    /// The `changed_at` for a policy that replaces this one at `now`: after
+    /// it, even on a clock that is behind.
+    pub fn next_changed_at(&self, now: i64) -> i64 {
+        now.max(self.changed_at.saturating_add(1))
+    }
+}
+
+/// The policy on one copy, when it has one that opens and checks. Anything
+/// else there (noise, another sealed object, a newer version's policy, one
+/// dated far ahead) is no policy: this device then keeps everything.
+pub async fn read_versions_policy(
+    store: &dyn ObjectStore,
+    kek: &ContentKek,
+    dek: &MasterDek,
+    now: i64,
+) -> Result<Option<VersionsPolicy>, SyncError> {
+    let Some(sealed) = fetch_small(store, POLICY_KEY).await? else {
+        return Ok(None);
+    };
+    let Ok(plain) = unseal_with_key(&sealed, kek.as_bytes()) else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_slice::<VersionsPolicy>(&plain)
+        .ok()
+        .filter(|p| p.checks(dek, now)))
+}
+
+pub async fn write_versions_policy(
+    store: &dyn ObjectStore,
+    kek: &ContentKek,
+    policy: &VersionsPolicy,
+) -> Result<(), SyncError> {
+    let plain = serde_json::to_vec(policy).map_err(|e| SyncError::Vault(e.to_string()))?;
+    let sealed =
+        seal_with_key(&plain, kek.as_bytes()).map_err(|e| SyncError::Vault(e.to_string()))?;
+    store.put(POLICY_KEY, sealed).await?;
+    Ok(())
+}
+
+/// The newest of the policies read from each copy.
+pub fn newest_policy(read: impl IntoIterator<Item = VersionsPolicy>) -> Option<VersionsPolicy> {
+    read.into_iter().max_by_key(|p| p.changed_at)
+}

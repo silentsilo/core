@@ -1132,6 +1132,15 @@ pub fn init_gc(conn: &Connection) -> rusqlite::Result<()> {
             first_seen INTEGER NOT NULL,
             PRIMARY KEY (target, blob_id)
         );
+        -- Earlier versions under `versions/` no longer wanted, per target,
+        -- with when this device first saw each so: the same grace as a
+        -- blob before the version goes.
+        CREATE TABLE IF NOT EXISTS version_gc_seen (
+            target     TEXT NOT NULL,
+            blob_id    TEXT NOT NULL,
+            first_seen INTEGER NOT NULL,
+            PRIMARY KEY (target, blob_id)
+        );
         ",
     )
 }
@@ -1182,6 +1191,54 @@ pub fn set_gc_first_seen(
     for (id, seen) in candidates {
         tx.execute(
             "INSERT OR REPLACE INTO blob_gc_seen(target, blob_id, first_seen) VALUES (?1, ?2, ?3)",
+            params![target.to_string(), id.to_string(), seen],
+        )
+        .map_err(db)?;
+    }
+    tx.commit().map_err(db)?;
+    Ok(())
+}
+
+/// One target's earlier versions no longer wanted, with when this device
+/// first saw each so.
+pub fn version_gc_first_seen(
+    conn: &Connection,
+    target: Uuid,
+) -> CoreResult<std::collections::HashMap<Uuid, i64>> {
+    let mut stmt = conn
+        .prepare("SELECT blob_id, first_seen FROM version_gc_seen WHERE target = ?1")
+        .map_err(db)?;
+    let rows = stmt
+        .query_map([target.to_string()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(db)?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let (id, seen) = row.map_err(db)?;
+        if let Ok(id) = Uuid::parse_str(&id) {
+            out.insert(id, seen);
+        }
+    }
+    Ok(out)
+}
+
+/// Replaces one target's unwanted versions with `candidates`: one wanted
+/// again, or gone, drops out and starts over if it comes back.
+pub fn set_version_gc_first_seen(
+    conn: &mut Connection,
+    target: Uuid,
+    candidates: &std::collections::HashMap<Uuid, i64>,
+) -> CoreResult<()> {
+    let tx = conn.transaction().map_err(db)?;
+    tx.execute(
+        "DELETE FROM version_gc_seen WHERE target = ?1",
+        [target.to_string()],
+    )
+    .map_err(db)?;
+    for (id, seen) in candidates {
+        tx.execute(
+            "INSERT INTO version_gc_seen(target, blob_id, first_seen) VALUES (?1, ?2, ?3)",
             params![target.to_string(), id.to_string(), seen],
         )
         .map_err(db)?;

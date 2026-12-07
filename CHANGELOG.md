@@ -9,6 +9,33 @@ This repository has its own version line, separate from the desktop
 application's. A client pins a tag from here; the tag it pins is what its
 release notes should say.
 
+## [Unreleased]
+
+Two new objects at the root of a copy, under `versions/`, which no earlier
+release lists. No format version changed.
+
+### Added
+
+- Earlier versions of a file. The daily sweep copies each file's ten newest
+  earlier contents to `versions/<blob id>.sslo` before the blob sweep may
+  delete them from `blobs/`, and deletes one no longer wanted after the same
+  30-day grace (`silentsilo_sync::versions::keep_versions`,
+  `silentsilo_vfs::versions::versions_to_keep`). An edit made on an older
+  release is kept too, once a device of this one sees it.
+- `silentsilo_app::versions`: `list_versions`, `version_available`,
+  `save_version_to` (decrypts one version to a file) and `restore_version`
+  (seals it again as new content over the current one, through
+  `Vfs::replace_content`).
+- An optional age limit per silo, in `versions/policy.sealed`, sealed under
+  the content KEK and tagged under the vault DEK; the newest wins across
+  copies, and none means no limit (`set_policy_max_age_days`,
+  `policy_max_age_days`). `bytes_held` says what versions take per copy.
+- A seed carries `versions/`, and keeps the destination's policy when it has
+  one. `abort_stale_uploads` covers `versions/` on S3.
+- `silentsilo-fixture/tests/versions_untouched_by_old.rs`: core 1.0.0,
+  1.6.1, 1.10.0, 1.10.4 and 1.11.8 check, compact, sweep and seed a copy with
+  `versions/` and leave it byte for byte.
+
 ## [1.13.0] - post-quantum
 
 Two new values in existing formats, both of which every earlier release

@@ -20,6 +20,7 @@ mod state;
 mod store_config;
 mod sync_pass;
 mod unlock;
+pub mod versions;
 
 pub use host::{AppEvent, Host};
 pub use state::{
