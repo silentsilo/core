@@ -855,6 +855,7 @@ pub async fn run_sync_pass(
 ) -> Result<SyncReport, String> {
     let configured = host.targets(silo.id);
     if configured.is_empty() {
+        prune_local_versions(state, silo, unix_now());
         return Ok(SyncReport {
             silo_id: silo.id.to_string(),
             ..SyncReport::default()
@@ -2783,6 +2784,71 @@ async fn keep_earlier_versions(
         .collect();
     let _ = silentsilo_vfs::snapshot::set_version_gc_first_seen(&mut session.conn, target, &seen);
     crate::versions::record_bytes_held(session, target, outcome.bytes_held());
+}
+
+/// Where a silo with no backup storage counts the grace of its local
+/// versions in `version_gc_seen`: no copy has this id.
+const LOCAL_VERSIONS: Uuid = Uuid::nil();
+const LOCAL_VERSIONS_AT_META: &str = "versions_local_sweep_at";
+
+/// A silo with no backup storage keeps every earlier content in this
+/// device's cache, since nothing else ever deletes it there. Once a day, the
+/// silo's count and age limit apply to it as they do to `versions/` on a
+/// copy: a version no longer wanted goes after the same grace. Only content
+/// a file once held is considered, never one still referenced (a file in the
+/// trash, a conflict copy, an attachment), and nothing else in the cache.
+/// With no copy there is no other device to hold a different view.
+fn prune_local_versions(state: &AppState, silo: &SiloEntry, now: i64) {
+    let Ok(mut sessions) = state.sessions.lock() else {
+        return;
+    };
+    let Some(session) = sessions.get_mut(&silo.id) else {
+        return;
+    };
+    let vfs = Vfs::new(session);
+    let last = vfs
+        .get_meta(LOCAL_VERSIONS_AT_META)
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok());
+    if last.is_some_and(|at| (0..BLOB_SWEEP_INTERVAL_SECS).contains(&(now - at))) {
+        return;
+    }
+    let policy = crate::versions::local_policy(session);
+    let keep = policy
+        .as_ref()
+        .map_or(silentsilo_vfs::versions::VERSIONS_KEPT, |p| {
+            usize::from(p.keep)
+        });
+    let newer_than = policy.as_ref().and_then(|p| p.newer_than(now));
+    let (Ok(referenced), Ok(wanted), Ok(versions), Ok(first_seen)) = (
+        Vfs::new(session).referenced_blobs_with_attachments(),
+        silentsilo_vfs::versions::versions_to_keep(&session.conn, keep, newer_than),
+        silentsilo_vfs::versions::version_blobs(&session.conn),
+        silentsilo_vfs::snapshot::version_gc_first_seen(&session.conn, LOCAL_VERSIONS),
+    ) else {
+        return;
+    };
+    let paths = silentsilo_vault::VaultPaths::new(silo.path.clone());
+    let mut seen = std::collections::HashMap::new();
+    for blob in versions {
+        if referenced.contains(&blob) || wanted.contains(&blob) || !paths.blob_path(blob).is_file()
+        {
+            continue;
+        }
+        let first = first_seen.get(&blob).copied().unwrap_or(now);
+        if now - first >= BLOB_SWEEP_GRACE_SECS {
+            let _ = silentsilo_vault::remove_blob_from_cache(&silo.path, blob);
+        } else {
+            seen.insert(blob, first);
+        }
+    }
+    let _ = silentsilo_vfs::snapshot::set_version_gc_first_seen(
+        &mut session.conn,
+        LOCAL_VERSIONS,
+        &seen,
+    );
+    let _ = Vfs::new(session).set_meta(LOCAL_VERSIONS_AT_META, &now.to_string());
 }
 
 /// A client runs the pass on a spawned task, so its future has to be `Send`.

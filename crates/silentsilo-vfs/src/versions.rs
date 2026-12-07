@@ -156,3 +156,21 @@ pub fn versions_to_keep(
     }
     Ok(out)
 }
+
+/// Every blob some file once held, by `content_versions`: the content that
+/// can be an earlier version. The caller takes out what is still referenced.
+pub fn version_blobs(conn: &Connection) -> CoreResult<HashSet<Uuid>> {
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT blob_id FROM content_versions")
+        .map_err(db)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(db)?;
+    let mut out = HashSet::new();
+    for row in rows {
+        if let Ok(id) = Uuid::parse_str(&row.map_err(db)?) {
+            out.insert(id);
+        }
+    }
+    Ok(out)
+}

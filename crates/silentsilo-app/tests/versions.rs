@@ -414,3 +414,156 @@ async fn a_policy_from_a_later_release_stops_deletions_and_stays() {
         "overwritten"
     );
 }
+
+#[tokio::test]
+async fn a_silo_with_no_backup_storage_keeps_its_versions_on_the_device() {
+    let storage = tempfile::tempdir().unwrap();
+    let mut a = Device::new(Uuid::new_v4(), None, storage.path());
+    a.host = Targets(Vec::new());
+    let mut blobs = Vec::new();
+    let mut file = Uuid::nil();
+    for text in ["one", "two", "three"] {
+        let (id, blob) = a.import("notes.txt", text.as_bytes());
+        file = id;
+        blobs.push(blob);
+        a.pass().await;
+    }
+    a.age_graces();
+    a.pass().await;
+    assert_eq!(list_versions(&a.state, &a.silo, file).unwrap().len(), 3);
+    for blob in &blobs {
+        assert!(version_available(&a.host, &a.silo, *blob).await);
+    }
+    assert_eq!(a.saved(file, blobs[0]).await, b"one");
+    restore_version(&a.state, &a.host, &a.silo, file, blobs[1])
+        .await
+        .unwrap();
+    assert_eq!(a.read(file).await, b"two");
+    assert!(std::fs::read_dir(storage.path()).unwrap().next().is_none());
+}
+
+fn in_cache(d: &Device, blob: Uuid) -> bool {
+    d.root().join(format!("blobs/{blob}.sslo")).is_file()
+}
+
+/// A pass on a device with no backup storage, with its daily local check due.
+async fn local_pass(d: &Device) {
+    d.with(|_, conn| {
+        conn.execute(
+            "DELETE FROM vault_meta WHERE key = 'versions_local_sweep_at'",
+            [],
+        )
+        .unwrap()
+    });
+    run_sync_pass(&d.state, &d.host, &d.silo).await.unwrap();
+}
+
+fn without_storage(storage: &Path) -> Device {
+    let mut d = Device::new(Uuid::new_v4(), None, storage);
+    d.host = Targets(Vec::new());
+    d
+}
+
+fn held(d: &Device, blobs: &[Uuid]) -> Vec<Uuid> {
+    blobs.iter().copied().filter(|b| in_cache(d, *b)).collect()
+}
+
+#[tokio::test]
+async fn without_backup_storage_the_count_applies_on_the_device_after_its_grace() {
+    let storage = tempfile::tempdir().unwrap();
+    let a = without_storage(storage.path());
+    let mut blobs = Vec::new();
+    let mut file = Uuid::nil();
+    for i in 0..13 {
+        let (id, blob) = a.import("log.txt", format!("v{i}").as_bytes());
+        file = id;
+        blobs.push(blob);
+    }
+    local_pass(&a).await;
+    assert_eq!(held(&a, &blobs), blobs, "deleted before its grace");
+    // Once a day, even past the grace.
+    a.age_graces();
+    run_sync_pass(&a.state, &a.host, &a.silo).await.unwrap();
+    assert_eq!(held(&a, &blobs), blobs);
+
+    local_pass(&a).await;
+    assert_eq!(
+        held(&a, &blobs),
+        blobs[2..].to_vec(),
+        "ten earlier and the current one"
+    );
+    assert_eq!(a.read(file).await, b"v12");
+    assert_eq!(a.saved(file, blobs[2]).await, b"v2");
+
+    set_policy_keep(&a.state, &a.silo, 3).unwrap();
+    local_pass(&a).await;
+    assert_eq!(
+        held(&a, &blobs),
+        blobs[2..].to_vec(),
+        "a lower count waits its grace"
+    );
+    a.age_graces();
+    local_pass(&a).await;
+    assert_eq!(held(&a, &blobs), blobs[9..].to_vec());
+    assert!(std::fs::read_dir(storage.path()).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn without_backup_storage_trash_and_other_files_are_never_touched() {
+    let storage = tempfile::tempdir().unwrap();
+    let a = without_storage(storage.path());
+    set_policy_keep(&a.state, &a.silo, 3).unwrap();
+    let mut trashed = Vec::new();
+    let mut file = Uuid::nil();
+    for i in 0..5 {
+        let (id, blob) = a.import("old.txt", format!("t{i}").as_bytes());
+        file = id;
+        trashed.push(blob);
+    }
+    a.with(|vfs, _| vfs.trash_file(file).unwrap());
+    let (_, single) = a.import("single.txt", b"only");
+    // A blob in the cache no file ever held: not a version, not touched.
+    let stray = Uuid::new_v4();
+    std::fs::write(a.root().join(format!("blobs/{stray}.sslo")), b"x").unwrap();
+
+    local_pass(&a).await;
+    a.age_graces();
+    local_pass(&a).await;
+    // The trashed file keeps its content and its three newest earlier ones.
+    assert_eq!(held(&a, &trashed), trashed[1..].to_vec());
+    assert!(in_cache(&a, single));
+    assert!(in_cache(&a, stray));
+}
+
+#[tokio::test]
+async fn backup_storage_added_later_takes_the_versions_the_device_kept() {
+    let storage = tempfile::tempdir().unwrap();
+    let mut a = without_storage(storage.path());
+    let mut blobs = Vec::new();
+    let mut file = Uuid::nil();
+    for i in 0..13 {
+        let (id, blob) = a.import("log.txt", format!("v{i}").as_bytes());
+        file = id;
+        blobs.push(blob);
+    }
+    local_pass(&a).await;
+    a.age_graces();
+    local_pass(&a).await;
+    assert_eq!(held(&a, &blobs), blobs[2..].to_vec());
+
+    a.host = Targets(vec![BackupTarget {
+        config: StoreConfig::Folder {
+            path: storage.path().to_path_buf(),
+        },
+        label: String::new(),
+        role: TargetRole::Working,
+    }]);
+    a.pass().await;
+    a.pass().await;
+    assert_eq!(kept_of(storage.path(), &blobs[..12]), blobs[2..12].to_vec());
+    for blob in &blobs[2..12] {
+        a.drop_from_cache(*blob);
+    }
+    assert_eq!(a.saved(file, blobs[2]).await, b"v2");
+    assert!(!version_available(&a.host, &a.silo, blobs[0]).await);
+}

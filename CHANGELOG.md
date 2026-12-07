@@ -32,6 +32,9 @@ release lists. No format version changed.
   defaults (`set_policy_keep`, `policy_keep`, `set_policy_max_age_days`,
   `policy_max_age_days`). A policy in a later version is left in place and
   stops deletions on that copy. `bytes_held` says what versions take per copy.
+- A silo with no backup storage applies the same count and age limit to
+  the earlier contents in the device's cache, once a day, after the same
+  grace; until now they stayed there for good.
 - A seed carries `versions/`, and keeps the destination's policy when it has
   one. `abort_stale_uploads` covers `versions/` on S3.
 - `silentsilo-fixture/tests/versions_untouched_by_old.rs`: core 1.0.0,

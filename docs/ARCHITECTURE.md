@@ -743,6 +743,15 @@ which survives compaction for edited files.
   the copy, and the sweep deletes no version there while it stands: that
   release may keep more than this one would. A build that read it as none
   would delete down to its own default.
+- A silo with no backup storage keeps every earlier content in this
+  device's cache, since nothing else deletes it there. Once a day the pass
+  (`prune_local_versions`, run where it would return early for want of a
+  copy) applies the same count and age limit there, with the same grace,
+  counted in `version_gc_seen` under the nil target. Only blobs in
+  `content_versions` are considered, never a referenced one (a file in the
+  trash, a conflict copy, an attachment). With no copy there is no other
+  device, so the local record set is the whole view. Storage added later
+  takes the versions left, copied from the cache by the first sweep.
 - Restoring decrypts the version and seals it again as new content, recorded
   with `ReplaceFileContent` over the current content (`Vfs::replace_content`).
   Reusing the old blob id would make A→B→A read as an edit on stale content
