@@ -718,9 +718,11 @@ version's record still open it. Nothing about a version is new state: which
 content a file held, when and from which device, is `content_versions`,
 which survives compaction for edited files.
 
-- What to keep is a pure function of the record set: each file's ten newest
-  earlier contents (`VERSIONS_KEPT`), never one still referenced (a conflict
-  copy), and none written before the silo's age limit when it has one. An
+- What to keep is a pure function of the record set and the policy: each
+  file's newest earlier contents, as many as the silo's count (10 by default,
+  `VERSIONS_KEPT`; one of `VERSIONS_KEPT_CHOICES`), never one still
+  referenced (a conflict copy), and none written before the silo's age limit
+  when it has one. An
   edit made on a device of an older release is kept the same way, by the
   first device of this release whose sweep sees its record.
 - The copy comes from this device's cache when it holds the blob, else from
@@ -730,12 +732,17 @@ which survives compaction for edited files.
 - A version no longer wanted goes after the blob sweep's grace, counted per
   copy in `version_gc_seen` (local bookkeeping, like `blob_gc_seen`). The
   sweep never deletes a wanted one, and never touches `blobs/` for it.
-- The age limit is the silo's, in `versions/policy.sealed`: sealed under the
-  content KEK, tagged under a key derived from the vault DEK, newest
-  believable one wins across copies and this device's remembered one. One that
-  does not check is none, and none means no limit: a device that has not read
-  a limit keeps more, never less. A limit set on a device reaches every copy
-  on its next pass.
+- The count and the age limit are the silo's, in `versions/policy.sealed`:
+  sealed under the content KEK, tagged under a key derived from the vault
+  DEK, newest believable one wins across copies and this device's remembered
+  one. One that does not check is none, and none means the defaults (10, no
+  age limit). A choice set on a device reaches every copy on its next pass. A
+  lower count deletes nothing at once: the versions past it wait the grace
+  like any other.
+- A policy of this kind in a later `version` (`CopyPolicy::Later`) is left on
+  the copy, and the sweep deletes no version there while it stands: that
+  release may keep more than this one would. A build that read it as none
+  would delete down to its own default.
 - Restoring decrypts the version and seals it again as new content, recorded
   with `ReplaceFileContent` over the current content (`Vfs::replace_content`).
   Reusing the old blob id would make A→B→A read as an edit on stale content
@@ -859,7 +866,7 @@ sealed object, or a new reader of an old kind, comes with that test.
 | `inbox/keys/*.sealed` | `load_inbox_keys` | `key_id == name`, version 1 | `inbox.rs` `an_inbox_key_moved_under_another_name_opens_nothing` |
 | `inbox/senders/*.sealed` | `load_senders` | `sender_id == name`, version 1 | `inbox.rs` `a_sender_moved_under_another_name_sends_nothing` |
 | `recovery.env`, `keys/recovery.json` | `unwrap_with_code`, `is_authentic` | the wrapped DEK opens only under the code's key; the tag covers it | vault `recovery.rs` `a_security_keys_wrapping_moved_into_the_envelope_opens_nothing` |
-| `versions/policy.sealed` | `read_versions_policy`, `settle_policy` | one per silo; `kind` must be `versions-policy` with unknown fields refused, so other KEK-sealed kinds do not parse; `auth` under the DEK covers every field; one that does not check is no policy (keep everything) | sync `versions.rs` `another_object_sealed_under_the_kek_moved_there_is_not_a_policy`, `a_policy_that_does_not_check_is_no_policy` |
+| `versions/policy.sealed` | `read_versions_policy`, `settle_policy` | one per silo; `kind` must be `versions-policy` with unknown fields refused, so other KEK-sealed kinds do not parse; `auth` under the DEK covers every field; one that does not check is no policy (the defaults); a later `version` deletes nothing | sync `versions.rs` `another_object_sealed_under_the_kek_moved_there_is_not_a_policy`, `a_policy_that_does_not_check_is_no_policy`, `the_tag_covers_the_count`, `a_policy_from_a_later_release_is_reported_as_such`; app `versions.rs` `a_policy_from_a_later_release_stops_deletions_and_stays` |
 | `versions/*.sslo` | `fetch_version_to_file`, `keep_versions` (cached copy), seed | the blob header must name the id in the key; the version's key from `content_versions` authenticates the content | sync `versions.rs` `another_blob_under_a_versions_name_is_refused`, `a_cached_file_that_is_not_that_blob_is_not_sent` |
 | `audit/policy.sealed` | `read_audit_policy`, `settle_audit_policy` | one per silo; other KEK-sealed kinds do not parse and are an error; `auth` under the DEK covers every field | audit `keyring.rs` `a_sealed_object_of_another_kind_is_not_a_policy`, `a_policy_s_tag_checks_under_its_dek_only_and_covers_every_field` |
 | `audit/keys/*.json` (wrapped private key inside) | `read_audit_key`, `AuditKey::unwrap_with`, `read_silo_keys` | `key_id == name`; the private key must give the entry's public key | sync `audit_log.rs` `a_log_key_moved_under_another_keys_name_is_refused`, audit `keyring.rs` `a_private_key_moved_under_another_log_keys_entry_is_refused` |

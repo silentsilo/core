@@ -5,10 +5,12 @@
 
 use silentsilo_core::FileEntry;
 use silentsilo_store::ObjectStore;
-use silentsilo_sync::versions::{VersionsPolicy, fetch_version_to_file, write_versions_policy};
+use silentsilo_sync::versions::{
+    CopyPolicy, VersionsPolicy, fetch_version_to_file, write_versions_policy,
+};
 use silentsilo_vault::SiloEntry;
 use silentsilo_vfs::Vfs;
-use silentsilo_vfs::versions::FileVersion;
+use silentsilo_vfs::versions::{FileVersion, VERSIONS_KEPT, VERSIONS_KEPT_CHOICES};
 use uuid::Uuid;
 
 use crate::{AppState, Host, open_scratch_dir};
@@ -51,6 +53,14 @@ pub fn policy_max_age_days(state: &AppState, silo: &SiloEntry) -> Result<Option<
     Ok(local_policy(session).and_then(|p| p.max_age_days))
 }
 
+/// How many earlier versions of each file the silo keeps, as this device
+/// last read or set it.
+pub fn policy_keep(state: &AppState, silo: &SiloEntry) -> Result<usize, String> {
+    let sessions = state.sessions.lock().map_err(|e| e.to_string())?;
+    let session = sessions.get(&silo.id).ok_or_else(locked)?;
+    Ok(local_policy(session).map_or(VERSIONS_KEPT, |p| usize::from(p.keep)))
+}
+
 /// Sets the silo's age limit. Spread to every copy by the next pass; until a
 /// device has read it, that device keeps more, never less.
 pub fn set_policy_max_age_days(
@@ -61,11 +71,37 @@ pub fn set_policy_max_age_days(
     if max_age_days == Some(0) {
         return Err("an age limit is at least one day".into());
     }
+    change_policy(state, silo, |policy| policy.1 = max_age_days)
+}
+
+/// Sets how many earlier versions of each file the silo keeps, one of
+/// [`VERSIONS_KEPT_CHOICES`]. Spread like the age limit. Versions past a
+/// lower count go after the sweep's grace, not at once.
+pub fn set_policy_keep(state: &AppState, silo: &SiloEntry, keep: usize) -> Result<(), String> {
+    if !VERSIONS_KEPT_CHOICES.contains(&keep) {
+        return Err(format!("keep one of {VERSIONS_KEPT_CHOICES:?} versions"));
+    }
+    let keep = u16::try_from(keep).map_err(|e| e.to_string())?;
+    change_policy(state, silo, |policy| policy.0 = keep)
+}
+
+/// A new policy from the one this device holds (or the defaults), dated
+/// after it, marked for every copy.
+fn change_policy(
+    state: &AppState,
+    silo: &SiloEntry,
+    change: impl FnOnce(&mut (u16, Option<u32>)),
+) -> Result<(), String> {
     let sessions = state.sessions.lock().map_err(|e| e.to_string())?;
     let session = sessions.get(&silo.id).ok_or_else(locked)?;
     let now = now_secs();
-    let changed_at = local_policy(session).map_or(now, |p| p.next_changed_at(now));
-    let policy = VersionsPolicy::new(max_age_days, changed_at, &session.dek);
+    let held = local_policy(session);
+    let mut choice = held
+        .as_ref()
+        .map_or((VERSIONS_KEPT as u16, None), |p| (p.keep, p.max_age_days));
+    change(&mut choice);
+    let changed_at = held.map_or(now, |p| p.next_changed_at(now));
+    let policy = VersionsPolicy::new(choice.0, choice.1, changed_at, &session.dek);
     save_local_policy(session, &policy)?;
     Vfs::new(session)
         .set_meta(POLICY_UNSENT_META, "1")
@@ -131,43 +167,67 @@ pub(crate) fn policy_unsent(session: &silentsilo_vault::VaultSession) -> bool {
         .is_some()
 }
 
+/// What [`settle_policy`] found: the policy in force (`None` when the silo
+/// has none: the defaults), and whether a copy holds one from a later
+/// release, on which nothing may be deleted.
+pub(crate) struct Settled {
+    pub policy: Option<VersionsPolicy>,
+    pub later: bool,
+}
+
 /// Takes in the newest policy among this device's and the copies', and
-/// writes it to every copy that holds an older one or none. Returns the
-/// policy in force, `None` when the silo has none (keep everything). A copy
-/// that cannot be read keeps what it has. With `every_copy`, the caller passed
-/// every copy it reaches, and the unsent mark goes once all of them took it;
-/// the sweep settles one copy at a time and leaves the mark alone.
+/// writes it to every copy that holds an older one or none. A copy that
+/// cannot be read keeps what it has, and so does one holding a policy from a
+/// later release. With `every_copy`, the caller passed every copy it
+/// reaches, and the unsent mark goes once all of them took it; the sweep
+/// settles one copy at a time and leaves the mark alone.
 pub(crate) async fn settle_policy(
     state: &AppState,
     host: &dyn Host,
     silo: &SiloEntry,
     stores: &[(Uuid, &dyn ObjectStore)],
     every_copy: bool,
-) -> Option<VersionsPolicy> {
+) -> Settled {
+    let none = Settled {
+        policy: None,
+        later: false,
+    };
     let now = now_secs();
-    let (kek, dek, local) = {
-        let sessions = state.sessions.lock().ok()?;
+    let Some((kek, dek, local)) = state.sessions.lock().ok().and_then(|sessions| {
         let session = sessions.get(&silo.id)?;
-        (
+        Some((
             session.kek.clone(),
             session.dek.clone(),
             local_policy(session),
-        )
+        ))
+    }) else {
+        return none;
     };
     let mut read = Vec::new();
     let mut answered = Vec::new();
+    let mut later_copies = 0;
     for (id, store) in stores {
         match silentsilo_sync::versions::read_versions_policy(*store, &kek, &dek, now).await {
-            Ok(policy) => {
-                answered.push((*id, *store, policy.clone()));
-                read.extend(policy);
+            Ok(CopyPolicy::Later) => later_copies += 1,
+            Ok(held) => {
+                let held = held.policy();
+                answered.push((*id, *store, held.clone()));
+                read.extend(held);
             }
             Err(e) => host.warn("versions", &format!("policy not read: {e}")),
         }
     }
-    let newest = silentsilo_sync::versions::newest_policy(local.clone().into_iter().chain(read))?;
+    let later = later_copies > 0;
+    let Some(newest) =
+        silentsilo_sync::versions::newest_policy(local.clone().into_iter().chain(read))
+    else {
+        return Settled {
+            policy: None,
+            later,
+        };
+    };
 
-    let mut all_sent = answered.len() == stores.len();
+    let mut all_sent = answered.len() + later_copies == stores.len();
     for (_, store, held) in &answered {
         if held.as_ref() == Some(&newest) {
             continue;
@@ -191,7 +251,10 @@ pub(crate) async fn settle_policy(
             );
         }
     }
-    Some(newest)
+    Settled {
+        policy: Some(newest),
+        later,
+    }
 }
 
 /// The version's row, and the content key that opens it.

@@ -183,8 +183,9 @@ const POLICY_KIND: &str = "versions-policy";
 pub const MAX_POLICY_AHEAD_SECS: i64 = 86_400;
 
 /// The silo's choice for earlier versions, the same on every device. With
-/// none, or one that does not check, a device keeps versions with no age
-/// limit: the direction that never deletes what another device keeps.
+/// none, or one that does not check, a device keeps the default count with
+/// no age limit; with one from a later release, it deletes none there
+/// ([`CopyPolicy::Later`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VersionsPolicy {
@@ -192,6 +193,8 @@ pub struct VersionsPolicy {
     /// moved here, does not parse as a policy.
     kind: String,
     version: u16,
+    /// How many earlier versions of each file are kept.
+    pub keep: u16,
     /// Versions older than this many days go; `None` keeps them.
     pub max_age_days: Option<u32>,
     /// Seconds. The newest believable policy wins across copies.
@@ -206,10 +209,11 @@ fn policy_key(dek: &MasterDek) -> [u8; 32] {
 }
 
 impl VersionsPolicy {
-    pub fn new(max_age_days: Option<u32>, changed_at: i64, dek: &MasterDek) -> Self {
+    pub fn new(keep: u16, max_age_days: Option<u32>, changed_at: i64, dek: &MasterDek) -> Self {
         let mut policy = Self {
             kind: POLICY_KIND.into(),
             version: POLICY_VERSION,
+            keep,
             max_age_days,
             changed_at,
             auth: String::new(),
@@ -221,6 +225,7 @@ impl VersionsPolicy {
     fn tag(&self, dek: &MasterDek) -> String {
         let mut body = b"silentsilo versions policy\0".to_vec();
         body.extend_from_slice(&self.version.to_be_bytes());
+        body.extend_from_slice(&self.keep.to_be_bytes());
         match self.max_age_days {
             Some(days) => {
                 body.push(1);
@@ -238,6 +243,7 @@ impl VersionsPolicy {
         let expected = self.tag(dek);
         self.kind == POLICY_KIND
             && self.version == POLICY_VERSION
+            && self.keep >= 1
             && self.auth.len() == expected.len()
             && self
                 .auth
@@ -260,7 +266,7 @@ impl VersionsPolicy {
     /// The same choice and date, tagged under `dek`: after a rotation, what
     /// this device held under the old key, so the choice survives it.
     pub fn retagged(&self, dek: &MasterDek) -> Self {
-        Self::new(self.max_age_days, self.changed_at, dek)
+        Self::new(self.keep, self.max_age_days, self.changed_at, dek)
     }
 
     /// The age limit as a lower bound on `content_versions.at`, at `now`.
@@ -276,24 +282,59 @@ impl VersionsPolicy {
     }
 }
 
-/// The policy on one copy, when it has one that opens and checks. Anything
-/// else there (noise, another sealed object, a newer version's policy, one
-/// dated far ahead) is no policy: this device then keeps everything.
+/// What one copy holds under [`POLICY_KEY`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyPolicy {
+    /// Nothing, or nothing that checks (noise, another sealed object, one
+    /// tagged under another key, one dated far ahead). Overwritten by the
+    /// policy this device holds.
+    None,
+    Holds(VersionsPolicy),
+    /// A policy in a later version than this build reads. Left in place, and
+    /// no version is deleted from that copy while it stands: it may keep more
+    /// than this build would.
+    Later,
+}
+
+impl CopyPolicy {
+    pub fn policy(self) -> Option<VersionsPolicy> {
+        match self {
+            Self::Holds(policy) => Some(policy),
+            Self::None | Self::Later => None,
+        }
+    }
+}
+
+/// A sealed policy object of this kind in a version past this build's.
+fn is_later_policy(plain: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(plain).is_ok_and(|v| {
+        v.get("kind").and_then(|k| k.as_str()) == Some(POLICY_KIND)
+            && v.get("version")
+                .and_then(|n| n.as_u64())
+                .is_some_and(|n| n > u64::from(POLICY_VERSION))
+    })
+}
+
+/// The policy on one copy.
 pub async fn read_versions_policy(
     store: &dyn ObjectStore,
     kek: &ContentKek,
     dek: &MasterDek,
     now: i64,
-) -> Result<Option<VersionsPolicy>, SyncError> {
+) -> Result<CopyPolicy, SyncError> {
     let Some(sealed) = fetch_small(store, POLICY_KEY).await? else {
-        return Ok(None);
+        return Ok(CopyPolicy::None);
     };
     let Ok(plain) = unseal_with_key(&sealed, kek.as_bytes()) else {
-        return Ok(None);
+        return Ok(CopyPolicy::None);
     };
+    if is_later_policy(&plain) {
+        return Ok(CopyPolicy::Later);
+    }
     Ok(serde_json::from_slice::<VersionsPolicy>(&plain)
         .ok()
-        .filter(|p| p.checks(dek, now)))
+        .filter(|p| p.checks(dek, now))
+        .map_or(CopyPolicy::None, CopyPolicy::Holds))
 }
 
 pub async fn write_versions_policy(

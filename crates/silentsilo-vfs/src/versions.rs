@@ -13,8 +13,12 @@ fn db(e: rusqlite::Error) -> CoreError {
     CoreError::Database(e.to_string())
 }
 
-/// How many earlier versions of each file are kept.
+/// How many earlier versions of each file are kept, unless the silo's
+/// policy says otherwise.
 pub const VERSIONS_KEPT: usize = 10;
+
+/// The counts a silo may choose from.
+pub const VERSIONS_KEPT_CHOICES: [usize; 5] = [3, 5, 10, 20, 50];
 
 /// One version of a file, as the history panel shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]

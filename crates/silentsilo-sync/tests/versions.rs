@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use silentsilo_crypto::{ContentKek, MasterDek};
 use silentsilo_store::FolderStore;
 use silentsilo_sync::versions::{
-    POLICY_KEY, VERSIONS_PER_SWEEP, VersionsPolicy, fetch_version_to_file, keep_versions,
-    newest_policy, read_versions_policy, version_key, write_versions_policy,
+    CopyPolicy, POLICY_KEY, VERSIONS_PER_SWEEP, VersionsPolicy, fetch_version_to_file,
+    keep_versions, newest_policy, read_versions_policy, version_key, write_versions_policy,
 };
 use uuid::Uuid;
 
@@ -246,6 +246,7 @@ async fn read(storage: &Path, kek: &ContentKek, dek: &MasterDek) -> Option<Versi
     )
     .await
     .unwrap()
+    .policy()
 }
 
 #[tokio::test]
@@ -253,14 +254,72 @@ async fn a_policy_written_reads_back_and_gives_its_age_limit() {
     let silo = Silo::new();
     let (kek, dek) = keys();
     assert!(read(&silo.storage, &kek, &dek).await.is_none());
-    let policy = VersionsPolicy::new(Some(30), 1_000, &dek);
+    let policy = VersionsPolicy::new(10, Some(30), 1_000, &dek);
     write_versions_policy(&silo.store(), &kek, &policy)
         .await
         .unwrap();
     let back = read(&silo.storage, &kek, &dek).await.unwrap();
     assert_eq!(back, policy);
     assert_eq!(back.newer_than(30 * 86_400 + 5), Some(5));
-    assert_eq!(VersionsPolicy::new(None, 1, &dek).newer_than(99), None);
+    assert_eq!(VersionsPolicy::new(10, None, 1, &dek).newer_than(99), None);
+
+    let fewer = VersionsPolicy::new(3, None, 2_000, &dek);
+    write_versions_policy(&silo.store(), &kek, &fewer)
+        .await
+        .unwrap();
+    assert_eq!(read(&silo.storage, &kek, &dek).await.unwrap().keep, 3);
+}
+
+#[tokio::test]
+async fn the_tag_covers_the_count() {
+    let silo = Silo::new();
+    let (kek, dek) = keys();
+    let policy = VersionsPolicy::new(3, None, 1_000, &dek);
+    let raw = policy.to_json().replace("\"keep\":3", "\"keep\":50");
+    assert_ne!(raw, policy.to_json());
+    let sealed = silentsilo_crypto::seal_with_key(raw.as_bytes(), kek.as_bytes()).unwrap();
+    std::fs::create_dir_all(silo.storage.join("versions")).unwrap();
+    std::fs::write(silo.storage.join(POLICY_KEY), sealed).unwrap();
+    assert!(read(&silo.storage, &kek, &dek).await.is_none());
+
+    let none = VersionsPolicy::new(0, None, 1_000, &dek);
+    write_versions_policy(&silo.store(), &kek, &none)
+        .await
+        .unwrap();
+    assert!(
+        read(&silo.storage, &kek, &dek).await.is_none(),
+        "keeps none"
+    );
+}
+
+#[tokio::test]
+async fn a_policy_from_a_later_release_is_reported_as_such() {
+    let silo = Silo::new();
+    let (kek, dek) = keys();
+    std::fs::create_dir_all(silo.storage.join("versions")).unwrap();
+    let store = FolderStore::new(silo.storage.clone());
+    for (plain, later) in [
+        (
+            r#"{"kind":"versions-policy","version":2,"keep":200,"changed_at":5}"#,
+            true,
+        ),
+        (
+            r#"{"kind":"versions-policy","version":1,"keep":200,"changed_at":5}"#,
+            false,
+        ),
+        (
+            r#"{"kind":"activity-policy","version":2,"changed_at":5}"#,
+            false,
+        ),
+    ] {
+        let sealed = silentsilo_crypto::seal_with_key(plain.as_bytes(), kek.as_bytes()).unwrap();
+        std::fs::write(silo.storage.join(POLICY_KEY), sealed).unwrap();
+        let held = read_versions_policy(&store, &kek, &dek, 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(held == CopyPolicy::Later, later, "{plain}");
+        assert!(held.policy().is_none());
+    }
 }
 
 #[tokio::test]
@@ -275,14 +334,14 @@ async fn a_policy_that_does_not_check_is_no_policy() {
     assert!(read(&silo.storage, &kek, &dek).await.is_none());
 
     // Written under the KEK by someone without the current DEK.
-    let forged = VersionsPolicy::new(Some(1), 1_000, &MasterDek::from_bytes([3; 32]));
+    let forged = VersionsPolicy::new(10, Some(1), 1_000, &MasterDek::from_bytes([3; 32]));
     write_versions_policy(&silo.store(), &kek, &forged)
         .await
         .unwrap();
     assert!(read(&silo.storage, &kek, &dek).await.is_none());
 
     // Dated far past this device's clock.
-    let ahead = VersionsPolicy::new(Some(1), 1_000_000 + 2 * 86_400, &dek);
+    let ahead = VersionsPolicy::new(10, Some(1), 1_000_000 + 2 * 86_400, &dek);
     write_versions_policy(&silo.store(), &kek, &ahead)
         .await
         .unwrap();
@@ -309,8 +368,8 @@ async fn another_object_sealed_under_the_kek_moved_there_is_not_a_policy() {
 #[test]
 fn the_newest_policy_wins() {
     let (_, dek) = keys();
-    let old = VersionsPolicy::new(None, 10, &dek);
-    let new = VersionsPolicy::new(Some(90), old.next_changed_at(5), &dek);
+    let old = VersionsPolicy::new(10, None, 10, &dek);
+    let new = VersionsPolicy::new(10, Some(90), old.next_changed_at(5), &dek);
     assert_eq!(new.changed_at, 11, "after the old one on a clock behind");
     assert_eq!(newest_policy([new.clone(), old.clone()]), Some(new.clone()));
     assert_eq!(newest_policy([old, new.clone()]), Some(new));
@@ -325,13 +384,17 @@ async fn a_seed_carries_versions_and_keeps_the_destinations_policy() {
     keep_versions(&silo.store(), &silo.local, &set(&[id]), &HashSet::new())
         .await
         .unwrap();
-    write_versions_policy(&silo.store(), &kek, &VersionsPolicy::new(Some(30), 5, &dek))
-        .await
-        .unwrap();
+    write_versions_policy(
+        &silo.store(),
+        &kek,
+        &VersionsPolicy::new(10, Some(30), 5, &dek),
+    )
+    .await
+    .unwrap();
 
     let copy = tempfile::tempdir().unwrap();
     let to = FolderStore::new(copy.path().to_path_buf());
-    let theirs = VersionsPolicy::new(Some(365), 9, &dek);
+    let theirs = VersionsPolicy::new(10, Some(365), 9, &dek);
     write_versions_policy(&to, &kek, &theirs).await.unwrap();
     silentsilo_sync::seed_target(&silo.store(), &to, &mut |_| {}, &|| false)
         .await

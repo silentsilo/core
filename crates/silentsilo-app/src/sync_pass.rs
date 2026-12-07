@@ -2723,8 +2723,15 @@ async fn keep_earlier_versions(
     now: i64,
 ) {
     let (target, store) = target;
-    let policy = crate::versions::settle_policy(state, host, silo, &[(target, store)], false).await;
-    let newer_than = policy.and_then(|p| p.newer_than(now));
+    let settled =
+        crate::versions::settle_policy(state, host, silo, &[(target, store)], false).await;
+    let keep = settled
+        .policy
+        .as_ref()
+        .map_or(silentsilo_vfs::versions::VERSIONS_KEPT, |p| {
+            usize::from(p.keep)
+        });
+    let newer_than = settled.policy.as_ref().and_then(|p| p.newer_than(now));
     let plan = {
         let Ok(sessions) = state.sessions.lock() else {
             return;
@@ -2733,11 +2740,7 @@ async fn keep_earlier_versions(
             return;
         };
         let (Ok(wanted), Ok(first_seen)) = (
-            silentsilo_vfs::versions::versions_to_keep(
-                &session.conn,
-                silentsilo_vfs::versions::VERSIONS_KEPT,
-                newer_than,
-            ),
+            silentsilo_vfs::versions::versions_to_keep(&session.conn, keep, newer_than),
             silentsilo_vfs::snapshot::version_gc_first_seen(&session.conn, target),
         ) else {
             return;
@@ -2747,9 +2750,10 @@ async fn keep_earlier_versions(
         (wanted, first_seen)
     };
     let (wanted, first_seen) = plan;
+    // A policy from a later release may keep more than this build would.
     let due: std::collections::HashSet<Uuid> = first_seen
         .iter()
-        .filter(|(_, seen)| now - **seen >= BLOB_SWEEP_GRACE_SECS)
+        .filter(|(_, seen)| !settled.later && now - **seen >= BLOB_SWEEP_GRACE_SECS)
         .map(|(id, _)| *id)
         .collect();
 

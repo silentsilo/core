@@ -26,10 +26,12 @@ release lists. No format version changed.
   `save_version_to` (decrypts one version to a file) and `restore_version`
   (seals it again as new content over the current one, through
   `Vfs::replace_content`).
-- An optional age limit per silo, in `versions/policy.sealed`, sealed under
-  the content KEK and tagged under the vault DEK; the newest wins across
-  copies, and none means no limit (`set_policy_max_age_days`,
-  `policy_max_age_days`). `bytes_held` says what versions take per copy.
+- A count per silo (3, 5, 10, 20 or 50, 10 by default) and an optional age
+  limit, in `versions/policy.sealed`, sealed under the content KEK and tagged
+  under the vault DEK; the newest wins across copies, and none means the
+  defaults (`set_policy_keep`, `policy_keep`, `set_policy_max_age_days`,
+  `policy_max_age_days`). A policy in a later version is left in place and
+  stops deletions on that copy. `bytes_held` says what versions take per copy.
 - A seed carries `versions/`, and keeps the destination's policy when it has
   one. `abort_stale_uploads` covers `versions/` on S3.
 - `silentsilo-fixture/tests/versions_untouched_by_old.rs`: core 1.0.0,

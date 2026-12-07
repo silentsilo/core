@@ -1,14 +1,14 @@
 //! Earlier versions of a file, end to end through real passes on a folder
 //! copy: kept under `versions/` before the sweep deletes them from `blobs/`,
 //! saved as a copy, restored, seen by another device, and held to the
-//! silo's age limit.
+//! silo's count and age limit.
 
 use std::path::{Path, PathBuf};
 
 use silentsilo_app::files::{import_file, read_file};
 use silentsilo_app::versions::{
-    bytes_held, list_versions, policy_max_age_days, restore_version, save_version_to,
-    set_policy_max_age_days, version_available,
+    bytes_held, list_versions, policy_keep, policy_max_age_days, restore_version, save_version_to,
+    set_policy_keep, set_policy_max_age_days, version_available,
 };
 use silentsilo_app::{AppEvent, AppState, Host, SyncReport, run_sync_pass};
 use silentsilo_store::StoreConfig;
@@ -308,4 +308,109 @@ async fn the_age_limit_reaches_the_other_device_and_old_versions_go() {
     b.pass().await;
     a.pass().await;
     assert_eq!(policy_max_age_days(&a.state, &a.silo).unwrap(), None);
+}
+
+/// Thirteen writes of one file on one device, synced, every earlier content
+/// let go from the cache. Returns the blobs, oldest first.
+async fn written_thirteen_times(a: &Device) -> Vec<Uuid> {
+    let mut blobs = Vec::new();
+    for i in 0..13 {
+        blobs.push(a.import("log.txt", format!("v{i}").as_bytes()).1);
+    }
+    a.pass().await;
+    for blob in &blobs[..12] {
+        a.drop_from_cache(*blob);
+    }
+    blobs
+}
+
+fn kept_of(storage: &Path, blobs: &[Uuid]) -> Vec<Uuid> {
+    blobs
+        .iter()
+        .copied()
+        .filter(|b| in_versions(storage, *b))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_count_reaches_the_other_device_and_a_lower_one_waits_its_grace() {
+    let storage = tempfile::tempdir().unwrap();
+    let a = Device::new(Uuid::new_v4(), None, storage.path());
+    let blobs = written_thirteen_times(&a).await;
+    a.pass().await;
+    a.age_graces();
+    a.pass().await;
+    assert_eq!(kept_of(storage.path(), &blobs[..12]), blobs[2..12].to_vec());
+
+    let vault_id = a.state.sessions.lock().unwrap()[&a.silo.id].vault_id;
+    let b = Device::new(vault_id, Some(&a), storage.path());
+    b.pass().await;
+    assert_eq!(policy_keep(&b.state, &b.silo).unwrap(), 10);
+
+    assert!(set_policy_keep(&a.state, &a.silo, 4).is_err());
+    assert!(set_policy_keep(&a.state, &a.silo, 0).is_err());
+    set_policy_max_age_days(&a.state, &a.silo, Some(365)).unwrap();
+    set_policy_keep(&a.state, &a.silo, 3).unwrap();
+    assert_eq!(policy_keep(&a.state, &a.silo).unwrap(), 3);
+    assert_eq!(
+        policy_max_age_days(&a.state, &a.silo).unwrap(),
+        Some(365),
+        "the count leaves the age limit alone"
+    );
+    a.pass().await;
+    b.pass().await;
+    assert_eq!(policy_keep(&b.state, &b.silo).unwrap(), 3);
+    assert_eq!(policy_max_age_days(&b.state, &b.silo).unwrap(), Some(365));
+    assert_eq!(
+        kept_of(storage.path(), &blobs[..12]),
+        blobs[2..12].to_vec(),
+        "deleted before its grace"
+    );
+    b.age_graces();
+    b.pass().await;
+    assert_eq!(kept_of(storage.path(), &blobs[..12]), blobs[9..12].to_vec());
+
+    // Raised again: what is left stays, nothing deleted comes back from nowhere.
+    set_policy_keep(&b.state, &b.silo, 50).unwrap();
+    b.pass().await;
+    a.pass().await;
+    assert_eq!(policy_keep(&a.state, &a.silo).unwrap(), 50);
+    assert_eq!(kept_of(storage.path(), &blobs[..12]), blobs[9..12].to_vec());
+}
+
+#[tokio::test]
+async fn a_policy_from_a_later_release_stops_deletions_and_stays() {
+    let storage = tempfile::tempdir().unwrap();
+    let a = Device::new(Uuid::new_v4(), None, storage.path());
+    set_policy_keep(&a.state, &a.silo, 3).unwrap();
+    let blobs = written_thirteen_times(&a).await;
+    a.pass().await;
+    assert_eq!(kept_of(storage.path(), &blobs[..12]), blobs[9..12].to_vec());
+
+    // A later release keeps more, under a policy this build does not read.
+    let kek = a.state.sessions.lock().unwrap()[&a.silo.id].kek.clone();
+    let later = br#"{"kind":"versions-policy","version":2,"keep":200,"changed_at":5}"#;
+    let sealed = silentsilo_crypto::seal_with_key(later, kek.as_bytes()).unwrap();
+    std::fs::write(storage.path().join("versions/policy.sealed"), &sealed).unwrap();
+    // Stand-ins for what it kept that this build would not.
+    let planted: Vec<Uuid> = blobs[..9].to_vec();
+    for blob in &planted {
+        std::fs::write(storage.path().join(format!("versions/{blob}.sslo")), b"x").unwrap();
+    }
+
+    set_policy_keep(&a.state, &a.silo, 5).unwrap();
+    a.pass().await;
+    a.age_graces();
+    a.pass().await;
+    for blob in &planted {
+        assert!(
+            in_versions(storage.path(), *blob),
+            "deleted under a later policy"
+        );
+    }
+    assert_eq!(
+        std::fs::read(storage.path().join("versions/policy.sealed")).unwrap(),
+        sealed,
+        "overwritten"
+    );
 }
