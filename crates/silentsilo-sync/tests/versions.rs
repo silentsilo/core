@@ -71,9 +71,15 @@ fn set(ids: &[Uuid]) -> HashSet<Uuid> {
 async fn a_wanted_version_is_copied_from_blobs_and_blobs_is_left_alone() {
     let silo = Silo::new();
     let (id, bytes) = silo.stored_blob(b"draft one");
-    let outcome = keep_versions(&silo.store(), &silo.local, &set(&[id]), &HashSet::new())
-        .await
-        .unwrap();
+    let outcome = keep_versions(
+        &silo.store(),
+        &silo.local,
+        &[id],
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome.copied, vec![id]);
     assert_eq!(silo.version(id).as_deref(), Some(&bytes[..]));
     assert_eq!(silo.blob(id).as_deref(), Some(&bytes[..]));
@@ -84,9 +90,15 @@ async fn a_wanted_version_is_copied_from_blobs_and_blobs_is_left_alone() {
     );
 
     // Already there: listed, not copied again.
-    let again = keep_versions(&silo.store(), &silo.local, &set(&[id]), &HashSet::new())
-        .await
-        .unwrap();
+    let again = keep_versions(
+        &silo.store(),
+        &silo.local,
+        &[id],
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
     assert!(again.copied.is_empty());
     assert_eq!(again.listed.get(&id).copied(), Some(bytes.len() as i64));
     assert_eq!(again.bytes_held(), bytes.len() as u64);
@@ -98,9 +110,15 @@ async fn the_devices_own_copy_is_sent_when_storage_lost_the_blob() {
     let id = Uuid::new_v4();
     let bytes = silentsilo_testkit::fake_blob(id.as_bytes(), b"only here");
     silo.cached(id, &bytes);
-    let outcome = keep_versions(&silo.store(), &silo.local, &set(&[id]), &HashSet::new())
-        .await
-        .unwrap();
+    let outcome = keep_versions(
+        &silo.store(),
+        &silo.local,
+        &[id],
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome.copied, vec![id]);
     assert_eq!(silo.version(id).as_deref(), Some(&bytes[..]));
 }
@@ -114,9 +132,15 @@ async fn a_cached_file_that_is_not_that_blob_is_not_sent() {
         id,
         &silentsilo_testkit::fake_blob(Uuid::new_v4().as_bytes(), b"x"),
     );
-    keep_versions(&silo.store(), &silo.local, &set(&[id]), &HashSet::new())
-        .await
-        .unwrap();
+    keep_versions(
+        &silo.store(),
+        &silo.local,
+        &[id],
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(silo.version(id).as_deref(), Some(&bytes[..]));
 }
 
@@ -124,9 +148,15 @@ async fn a_cached_file_that_is_not_that_blob_is_not_sent() {
 async fn a_version_no_one_has_is_reported_not_invented() {
     let silo = Silo::new();
     let id = Uuid::new_v4();
-    let outcome = keep_versions(&silo.store(), &silo.local, &set(&[id]), &HashSet::new())
-        .await
-        .unwrap();
+    let outcome = keep_versions(
+        &silo.store(),
+        &silo.local,
+        &[id],
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome.unavailable, vec![id]);
     assert!(silo.version(id).is_none());
 }
@@ -137,22 +167,40 @@ async fn an_unwanted_version_waits_for_its_grace_and_a_wanted_one_never_goes() {
     let (keep, _) = silo.stored_blob(b"keep");
     let (drop, _) = silo.stored_blob(b"drop");
     let store = silo.store();
-    keep_versions(&store, &silo.local, &set(&[keep, drop]), &HashSet::new())
-        .await
-        .unwrap();
+    keep_versions(
+        &store,
+        &silo.local,
+        &[keep, drop],
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
 
     // No longer wanted, not yet due: a candidate, still there.
-    let first = keep_versions(&store, &silo.local, &set(&[keep]), &HashSet::new())
-        .await
-        .unwrap();
+    let first = keep_versions(
+        &store,
+        &silo.local,
+        &[keep],
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(first.candidates, vec![drop]);
     assert!(first.deleted.is_empty());
     assert!(silo.version(drop).is_some());
 
     // Due: deleted. A wanted id in `due` is never deleted.
-    let second = keep_versions(&store, &silo.local, &set(&[keep]), &set(&[drop, keep]))
-        .await
-        .unwrap();
+    let second = keep_versions(
+        &store,
+        &silo.local,
+        &[keep],
+        &HashSet::new(),
+        &set(&[drop, keep]),
+    )
+    .await
+    .unwrap();
     assert_eq!(second.deleted, vec![drop]);
     assert!(silo.version(drop).is_none());
     assert!(silo.version(keep).is_some());
@@ -166,9 +214,15 @@ async fn the_policy_and_other_objects_there_are_never_taken_for_versions() {
     for name in ["policy.sealed", "notes.txt", "x.sslo.part"] {
         std::fs::write(silo.storage.join("versions").join(name), b"?").unwrap();
     }
-    let outcome = keep_versions(&silo.store(), &silo.local, &HashSet::new(), &HashSet::new())
-        .await
-        .unwrap();
+    let outcome = keep_versions(
+        &silo.store(),
+        &silo.local,
+        &[],
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
     assert!(outcome.listed.is_empty());
     assert!(outcome.candidates.is_empty());
     assert!(silo.storage.join("versions/policy.sealed").exists());
@@ -180,13 +234,25 @@ async fn one_sweep_copies_at_most_its_share() {
     let ids: Vec<Uuid> = (0..VERSIONS_PER_SWEEP + 3)
         .map(|i| silo.stored_blob(&[i as u8]).0)
         .collect();
-    let first = keep_versions(&silo.store(), &silo.local, &set(&ids), &HashSet::new())
-        .await
-        .unwrap();
+    let first = keep_versions(
+        &silo.store(),
+        &silo.local,
+        &ids,
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(first.copied.len(), VERSIONS_PER_SWEEP);
-    let second = keep_versions(&silo.store(), &silo.local, &set(&ids), &HashSet::new())
-        .await
-        .unwrap();
+    let second = keep_versions(
+        &silo.store(),
+        &silo.local,
+        &ids,
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(second.copied.len(), 3);
 }
 
@@ -200,7 +266,7 @@ async fn a_version_is_fetched_from_versions_then_from_blobs() {
     fetch_version_to_file(&[&store], id, &dest).await.unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), bytes);
     // Swept: from versions/.
-    keep_versions(&store, &silo.local, &set(&[id]), &HashSet::new())
+    keep_versions(&store, &silo.local, &[id], &HashSet::new(), &HashSet::new())
         .await
         .unwrap();
     std::fs::remove_file(silo.storage.join(format!("blobs/{id}.sslo"))).unwrap();
@@ -229,6 +295,15 @@ async fn another_blob_under_a_versions_name_is_refused() {
 }
 
 // ── The policy ──
+
+/// A policy as a later release writes it: unknown fields, and the tag this
+/// build checks.
+fn later_json(version: u64, changed_at: i64, dek: &MasterDek) -> String {
+    let auth = silentsilo_sync::versions::later_policy_auth(version, changed_at, dek);
+    format!(
+        r#"{{"kind":"versions-policy","version":{version},"keep":200,"changed_at":{changed_at},"later_auth":"{auth}"}}"#
+    )
+}
 
 fn keys() -> (ContentKek, MasterDek) {
     (
@@ -299,18 +374,20 @@ async fn a_policy_from_a_later_release_is_reported_as_such() {
     std::fs::create_dir_all(silo.storage.join("versions")).unwrap();
     let store = FolderStore::new(silo.storage.clone());
     for (plain, later) in [
+        (&later_json(2, 5, &dek), true),
         (
-            r#"{"kind":"versions-policy","version":2,"keep":200,"changed_at":5}"#,
-            true,
-        ),
-        (
-            r#"{"kind":"versions-policy","version":1,"keep":200,"changed_at":5}"#,
+            &r#"{"kind":"versions-policy","version":1,"keep":200,"changed_at":5}"#.to_string(),
             false,
         ),
         (
-            r#"{"kind":"activity-policy","version":2,"changed_at":5}"#,
+            &r#"{"kind":"activity-policy","version":2,"changed_at":5}"#.to_string(),
             false,
         ),
+        // Tagged under another vault key: whoever held the silo before a
+        // rotation.
+        (&later_json(2, 5, &MasterDek::from_bytes([9; 32])), false),
+        // Dated far past the reader's clock.
+        (&later_json(2, 10_000_000, &dek), false),
     ] {
         let sealed = silentsilo_crypto::seal_with_key(plain.as_bytes(), kek.as_bytes()).unwrap();
         std::fs::write(silo.storage.join(POLICY_KEY), sealed).unwrap();
@@ -381,9 +458,15 @@ async fn a_seed_carries_versions_and_keeps_the_destinations_policy() {
     let silo = Silo::new();
     let (kek, dek) = keys();
     let (id, bytes) = silo.stored_blob(b"v");
-    keep_versions(&silo.store(), &silo.local, &set(&[id]), &HashSet::new())
-        .await
-        .unwrap();
+    keep_versions(
+        &silo.store(),
+        &silo.local,
+        &[id],
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
     write_versions_policy(
         &silo.store(),
         &kek,
@@ -408,4 +491,87 @@ async fn a_seed_carries_versions_and_keeps_the_destinations_policy() {
         Some(theirs),
         "the seed overwrote a policy the destination had"
     );
+}
+
+// ── Audit, December 2026: reproductions ──
+
+#[tokio::test]
+async fn audit_versions_no_one_has_do_not_block_one_that_can_be_copied() {
+    let silo = Silo::new();
+    // Old content swept before this release: wanted, and nowhere.
+    let mut wanted: Vec<Uuid> = (1..=(VERSIONS_PER_SWEEP as u128 + 50))
+        .map(Uuid::from_u128)
+        .collect();
+    // A new edit's old content, still in blobs/, with an id that sorts last.
+    let id = Uuid::from_u128(u128::MAX - 1);
+    let bytes = silentsilo_testkit::fake_blob(id.as_bytes(), b"new edit");
+    std::fs::write(silo.storage.join(format!("blobs/{id}.sslo")), &bytes).unwrap();
+    // Newest first, as the caller orders them.
+    wanted.insert(0, id);
+    keep_versions(
+        &silo.store(),
+        &silo.local,
+        &wanted,
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        silo.version(id).as_deref(),
+        Some(&bytes[..]),
+        "never copied"
+    );
+}
+
+#[tokio::test]
+async fn audit_a_later_policy_needs_the_vault_key() {
+    let silo = Silo::new();
+    let (kek, dek) = keys();
+    std::fs::create_dir_all(silo.storage.join("versions")).unwrap();
+    // Sealed by someone who holds the content key and not the vault key.
+    let plain = br#"{"kind":"versions-policy","version":2}"#;
+    let sealed = silentsilo_crypto::seal_with_key(plain, kek.as_bytes()).unwrap();
+    std::fs::write(silo.storage.join(POLICY_KEY), sealed).unwrap();
+    let held = read_versions_policy(&silo.store(), &kek, &dek, 1_000_000)
+        .await
+        .unwrap();
+    assert_eq!(held, CopyPolicy::None);
+}
+
+#[test]
+fn audit_only_the_canonical_name_is_a_version() {
+    let id = Uuid::new_v4();
+    let upper = format!("versions/{}.sslo", id.to_string().to_uppercase());
+    let simple = format!("versions/{}.sslo", id.simple());
+    assert_eq!(silentsilo_sync::versions::version_id_from_key(&upper), None);
+    assert_eq!(
+        silentsilo_sync::versions::version_id_from_key(&simple),
+        None
+    );
+    assert_eq!(
+        silentsilo_sync::versions::version_id_from_key(&version_key(id)),
+        Some(id)
+    );
+}
+
+#[test]
+fn audit_sizes_storage_reports_do_not_overflow() {
+    let mut outcome = silentsilo_sync::versions::KeepOutcome::default();
+    for _ in 0..3 {
+        outcome.listed.insert(Uuid::new_v4(), i64::MAX);
+    }
+    assert_eq!(outcome.bytes_held(), u64::MAX);
+}
+
+#[tokio::test]
+async fn audit_a_policy_object_too_large_for_one_is_none() {
+    let silo = Silo::new();
+    let (kek, dek) = keys();
+    std::fs::create_dir_all(silo.storage.join("versions")).unwrap();
+    std::fs::write(silo.storage.join(POLICY_KEY), vec![0u8; 70 * 1024]).unwrap();
+    let held = read_versions_policy(&silo.store(), &kek, &dek, 1_000_000)
+        .await
+        .unwrap();
+    assert_eq!(held, CopyPolicy::None);
 }

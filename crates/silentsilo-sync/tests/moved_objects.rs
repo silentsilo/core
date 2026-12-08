@@ -84,6 +84,7 @@ fn credential(id: &str, wrapped_dek: &str) -> StoredFidoCredential {
         platform: false,
         revoked: false,
         unconfirmed: false,
+        followed: false,
     }
 }
 

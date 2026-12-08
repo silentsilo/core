@@ -940,6 +940,7 @@ pub fn fixture_keys(
             platform: kind != silentsilo_vault::KIND_FIDO2,
             revoked: false,
             unconfirmed: false,
+            followed: false,
         };
     let mut keys = vec![
         entry(

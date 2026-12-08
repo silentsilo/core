@@ -48,6 +48,7 @@ fn keys(ids: &[&str]) -> silentsilo_vault::StoredFidoKeys {
                 platform: false,
                 revoked: false,
                 unconfirmed: false,
+                followed: false,
             })
             .collect(),
     }

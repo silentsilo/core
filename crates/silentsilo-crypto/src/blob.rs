@@ -319,7 +319,7 @@ fn decrypt_inner(
     // refused blob must not leave a shortened plaintext where the caller
     // asked for the file, nor destroy whatever was already at that path.
     let temp = decrypt_temp_path(dest);
-    let mut dest_file = File::create(&temp)?;
+    let mut dest_file = create_temp(&temp)?;
     let key = Aes256Gcm::new_from_slice(key.as_bytes()).expect("valid key length");
     let result = decrypt_chunks(&mut source_file, &mut dest_file, &header, &key);
     // Dropped before either path, because Windows will neither rename nor
@@ -335,6 +335,22 @@ fn decrypt_inner(
             Err(e)
         }
     }
+}
+
+/// The temp file, made new: the name is predictable (the desktop shows a
+/// decrypt's progress by it), so whatever stands there is removed first and
+/// the create refuses anything put back in between. A link planted under that
+/// name in a folder others can write to is never followed with plaintext.
+fn create_temp(temp: &Path) -> std::io::Result<File> {
+    match std::fs::remove_file(temp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp)
 }
 
 /// Where [`decrypt_blob`] and [`decrypt_file`] write before they rename onto
@@ -762,6 +778,42 @@ mod tests {
         assert!(encrypt_stream(&mut source, &enc, &key, Uuid::new_v4(), Uuid::new_v4()).is_err());
         assert!(!enc.exists());
         assert!(!dir.path().join("blob.sslo.part").exists());
+    }
+
+    #[test]
+    fn a_stale_temp_file_does_not_stop_a_decrypt() {
+        let dir = tempdir().unwrap();
+        let plain = dir.path().join("in.bin");
+        let enc = dir.path().join("blob.sslo");
+        let out = dir.path().join("out.bin");
+        let key = generate_content_key();
+        let blob_id = Uuid::new_v4();
+        std::fs::write(&plain, b"contents").unwrap();
+        encrypt_file(&plain, &enc, &key, Uuid::new_v4(), blob_id).unwrap();
+        std::fs::write(decrypt_temp_path(&out), b"left by a crash, and longer").unwrap();
+        decrypt_file(&enc, &out, &key, blob_id, "").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"contents");
+    }
+
+    /// A link planted under the predictable temp name, in a folder another
+    /// user can write to, must not carry the plaintext to where it points.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_temp_name_is_not_followed() {
+        let dir = tempdir().unwrap();
+        let plain = dir.path().join("in.bin");
+        let enc = dir.path().join("blob.sslo");
+        let out = dir.path().join("out.bin");
+        let victim = dir.path().join("elsewhere");
+        let key = generate_content_key();
+        let blob_id = Uuid::new_v4();
+        std::fs::write(&plain, b"secret").unwrap();
+        encrypt_file(&plain, &enc, &key, Uuid::new_v4(), blob_id).unwrap();
+        std::fs::write(&victim, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&victim, decrypt_temp_path(&out)).unwrap();
+        decrypt_file(&enc, &out, &key, blob_id, "").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert_eq!(std::fs::read(&out).unwrap(), b"secret");
     }
 
     #[test]

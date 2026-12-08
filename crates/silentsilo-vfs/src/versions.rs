@@ -110,14 +110,17 @@ pub fn file_versions(conn: &Connection, file_id: Uuid) -> CoreResult<Vec<FileVer
 /// `keep` newest earlier versions, written at or after `newer_than` when
 /// that is set. Content still referenced is left out by the caller (a
 /// conflict copy holds an edit that lost), so this answers only "earlier".
+/// Newest first across files, by the log's order: the order a sweep copies
+/// them in, so a new edit's old content goes before old content no copy
+/// may hold any more.
 pub fn versions_to_keep(
     conn: &Connection,
     keep: usize,
     newer_than: Option<i64>,
-) -> CoreResult<HashSet<Uuid>> {
+) -> CoreResult<Vec<Uuid>> {
     let mut stmt = conn
         .prepare(
-            "SELECT cv.file_id, cv.blob_id, cv.at
+            "SELECT cv.file_id, cv.blob_id, cv.at, cv.lamport
                FROM content_versions cv JOIN files f ON f.id = cv.file_id
               WHERE cv.blob_id != f.blob_id
               ORDER BY cv.file_id, cv.lamport DESC, cv.device_id DESC, cv.op_id DESC",
@@ -129,14 +132,15 @@ pub fn versions_to_keep(
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
             ))
         })
         .map_err(db)?;
-    let mut out = HashSet::new();
+    let mut out: Vec<(i64, Uuid)> = Vec::new();
     let mut file = String::new();
     let mut taken: HashSet<Uuid> = HashSet::new();
     for row in rows {
-        let (file_id, blob, at) = row.map_err(db)?;
+        let (file_id, blob, at, lamport) = row.map_err(db)?;
         if file_id != file {
             file = file_id;
             taken.clear();
@@ -151,10 +155,16 @@ pub fn versions_to_keep(
         // newest `keep`, and an old one past the age stays out.
         taken.insert(blob_id);
         if newer_than.is_none_or(|limit| at >= limit) {
-            out.insert(blob_id);
+            out.push((lamport, blob_id));
         }
     }
-    Ok(out)
+    out.sort_by(|a, b| b.cmp(a));
+    let mut seen = HashSet::new();
+    Ok(out
+        .into_iter()
+        .map(|(_, id)| id)
+        .filter(|id| seen.insert(*id))
+        .collect())
 }
 
 /// Every blob some file once held, by `content_versions`: the content that

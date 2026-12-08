@@ -36,9 +36,13 @@ pub fn version_key(blob_id: Uuid) -> String {
 }
 
 /// The blob a key under `versions/` holds, or `None` for anything else
-/// there (the policy, a temporary file, a folder).
+/// there (the policy, a temporary file, a folder). Only the name this build
+/// writes counts: an uppercase or unhyphenated one would pass for a version
+/// held while every write and delete goes to the canonical name.
 pub fn version_id_from_key(key: &str) -> Option<Uuid> {
-    Uuid::parse_str(key.strip_prefix(VERSIONS_PREFIX)?.strip_suffix(".sslo")?).ok()
+    let name = key.strip_prefix(VERSIONS_PREFIX)?.strip_suffix(".sslo")?;
+    let id = Uuid::parse_str(name).ok()?;
+    (id.hyphenated().to_string() == name).then_some(id)
 }
 
 /// What [`keep_versions`] did to one copy.
@@ -66,7 +70,7 @@ impl KeepOutcome {
             .iter()
             .filter(|(id, _)| !gone.contains(id))
             .map(|(_, size)| (*size).max(0) as u64)
-            .sum()
+            .fold(0u64, u64::saturating_add)
     }
 }
 
@@ -74,11 +78,17 @@ impl KeepOutcome {
 /// missing, from this device's cache when it has the blob and otherwise
 /// within the copy, from `blobs/`; deletes what is not wanted and is in
 /// `due` (the caller's candidates past their grace). Never deletes a wanted
-/// version, and never touches `blobs/`.
+/// version or a `protected` one (content a file still points at), and never
+/// touches `blobs/`.
+///
+/// `wanted` comes newest first, and the copies are tried in that order: old
+/// content an earlier release already swept is wanted and in no copy, and
+/// tried first it would take every sweep's share for good.
 pub async fn keep_versions(
     store: &dyn ObjectStore,
     vault_root: &Path,
-    wanted: &HashSet<Uuid>,
+    wanted: &[Uuid],
+    protected: &HashSet<Uuid>,
     due: &HashSet<Uuid>,
 ) -> Result<KeepOutcome, SyncError> {
     let mut outcome = KeepOutcome::default();
@@ -88,12 +98,13 @@ pub async fn keep_versions(
         }
     }
 
-    let mut missing: Vec<Uuid> = wanted
+    let mut seen = HashSet::new();
+    let missing: Vec<Uuid> = wanted
         .iter()
-        .filter(|id| !outcome.listed.contains_key(id))
+        .filter(|id| seen.insert(**id) && !outcome.listed.contains_key(id))
         .copied()
         .collect();
-    missing.sort();
+    let wanted: HashSet<Uuid> = seen;
     let mut copied_sizes = Vec::new();
     for id in missing.into_iter().take(VERSIONS_PER_SWEEP) {
         let local = vault_root.join("blobs").join(format!("{id}.sslo"));
@@ -128,7 +139,7 @@ pub async fn keep_versions(
     let mut unwanted: Vec<Uuid> = outcome
         .listed
         .keys()
-        .filter(|id| !wanted.contains(id))
+        .filter(|id| !wanted.contains(id) && !protected.contains(id))
         .copied()
         .collect();
     unwanted.sort();
@@ -290,9 +301,9 @@ pub enum CopyPolicy {
     /// policy this device holds.
     None,
     Holds(VersionsPolicy),
-    /// A policy in a later version than this build reads. Left in place, and
-    /// no version is deleted from that copy while it stands: it may keep more
-    /// than this build would.
+    /// A policy in a later version than this build reads, carrying
+    /// [`later_policy_auth`]. Left in place, and no version is deleted from
+    /// that copy while it stands: it may keep more than this build would.
     Later,
 }
 
@@ -305,14 +316,40 @@ impl CopyPolicy {
     }
 }
 
-/// A sealed policy object of this kind in a version past this build's.
-fn is_later_policy(plain: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(plain).is_ok_and(|v| {
-        v.get("kind").and_then(|k| k.as_str()) == Some(POLICY_KIND)
-            && v.get("version")
-                .and_then(|n| n.as_u64())
-                .is_some_and(|n| n > u64::from(POLICY_VERSION))
-    })
+/// The tag every policy past version 1 carries as `later_auth`, so a build
+/// that cannot read the rest can still tell a holder of the current DEK wrote
+/// it: over the version and the date, under the same key as `auth`. Without
+/// it, whoever once held the content key could stop every deletion for good.
+pub fn later_policy_auth(version: u64, changed_at: i64, dek: &MasterDek) -> String {
+    let mut body = b"silentsilo versions policy later\0".to_vec();
+    body.extend_from_slice(&version.to_be_bytes());
+    body.extend_from_slice(&changed_at.to_be_bytes());
+    hex::encode(blake3::keyed_hash(&policy_key(dek), &body).as_bytes())
+}
+
+/// A sealed policy object of this kind in a version past this build's,
+/// written by a holder of the current DEK and dated believably at `now`.
+fn is_later_policy(plain: &[u8], dek: &MasterDek, now: i64) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(plain) else {
+        return false;
+    };
+    let (Some(version), Some(changed_at), Some(auth)) = (
+        v.get("version").and_then(|n| n.as_u64()),
+        v.get("changed_at").and_then(|n| n.as_i64()),
+        v.get("later_auth").and_then(|a| a.as_str()),
+    ) else {
+        return false;
+    };
+    let expected = later_policy_auth(version, changed_at, dek);
+    v.get("kind").and_then(|k| k.as_str()) == Some(POLICY_KIND)
+        && version > u64::from(POLICY_VERSION)
+        && changed_at <= now.saturating_add(MAX_POLICY_AHEAD_SECS)
+        && auth.len() == expected.len()
+        && auth
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
 }
 
 /// The policy on one copy.
@@ -322,13 +359,21 @@ pub async fn read_versions_policy(
     dek: &MasterDek,
     now: i64,
 ) -> Result<CopyPolicy, SyncError> {
+    // Larger than any policy: nothing this build or a later one wrote, so
+    // none, and written over. Read as an error it would stop every deletion
+    // on that copy for good, for anyone who can write storage.
+    match store.head(POLICY_KEY).await? {
+        None => return Ok(CopyPolicy::None),
+        Some(size) if crate::too_large(size) => return Ok(CopyPolicy::None),
+        Some(_) => {}
+    }
     let Some(sealed) = fetch_small(store, POLICY_KEY).await? else {
         return Ok(CopyPolicy::None);
     };
     let Ok(plain) = unseal_with_key(&sealed, kek.as_bytes()) else {
         return Ok(CopyPolicy::None);
     };
-    if is_later_policy(&plain) {
+    if is_later_policy(&plain, dek, now) {
         return Ok(CopyPolicy::Later);
     }
     Ok(serde_json::from_slice::<VersionsPolicy>(&plain)

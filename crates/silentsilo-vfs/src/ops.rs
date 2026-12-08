@@ -4539,7 +4539,10 @@ mod tests {
         let vfs = Vfs::new(&session);
         let (_, blobs) = edited(&vfs, VERSIONS_KEPT + 2);
         let (_, other) = edited_named(&vfs, "other.txt", 1);
-        let kept = versions_to_keep(&session.conn, VERSIONS_KEPT, None).unwrap();
+        let order = versions_to_keep(&session.conn, VERSIONS_KEPT, None).unwrap();
+        assert_eq!(order[0], other[0], "newest first, across files");
+        let kept: HashSet<Uuid> = order.iter().copied().collect();
+        assert_eq!(kept.len(), order.len());
 
         let current = *blobs.last().unwrap();
         assert!(!kept.contains(&current));
@@ -4567,7 +4570,7 @@ mod tests {
         );
         // Two kept by count; the age limit never reaches past them.
         let two = versions_to_keep(&session.conn, 2, Some(0)).unwrap();
-        assert_eq!(two, blobs[1..3].iter().copied().collect());
+        assert_eq!(two, vec![blobs[2], blobs[1]], "newest first");
     }
 
     #[test]
@@ -4590,7 +4593,7 @@ mod tests {
         assert_eq!(versions.len(), 4);
         assert_eq!(versions[0].blob_id, restored);
         let kept = versions_to_keep(&session.conn, 10, None).unwrap();
-        assert_eq!(kept, blobs.iter().copied().collect());
+        assert_eq!(kept, blobs.iter().rev().copied().collect::<Vec<_>>());
         assert!(
             vfs.replace_content(id, restored, 1, "h", None, "k")
                 .is_err()

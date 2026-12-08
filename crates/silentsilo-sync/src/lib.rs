@@ -1945,7 +1945,17 @@ pub async fn fetch_blob(
     // leave a truncated file that later reads as corrupt ciphertext.
     let final_path = blobs_dir.join(format!("{blob_id}.sslo"));
     let temp_path = blobs_dir.join(format!("{blob_id}.sslo.part"));
-    client.get_to_file(&blob_key(blob_id), &temp_path).await?;
+    // Content a file points at again (a stale device's record naming an
+    // earlier edit) may be left only among the kept versions.
+    if let Err(e) = client.get_to_file(&blob_key(blob_id), &temp_path).await
+        && client
+            .get_to_file(&versions::version_key(blob_id), &temp_path)
+            .await
+            .is_err()
+    {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(e.into());
+    }
     // What can be checked without the file's key: that it is a blob, and
     // this one. Anything else stays out of the cache, where it would be
     // opened, and sent to every copy that lacks it, as if it were the file.
@@ -2351,7 +2361,8 @@ pub async fn restore_missing_blobs(
     let (target_id, store) = target;
     for blob_id in missing.iter().copied().take(RESTORE_PER_PASS) {
         let path = vault_root.join("blobs").join(format!("{blob_id}.sslo"));
-        if !path.is_file() {
+        // The copy itself first: its `versions/` may hold it.
+        if !path.is_file() && fetch_blob(store, vault_root, blob_id).await.is_err() {
             let mut found = false;
             for (other, client) in others {
                 if *other == target_id {

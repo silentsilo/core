@@ -42,6 +42,7 @@ fn credential(id: &str, wrapped: &str) -> StoredFidoCredential {
         platform: false,
         revoked: false,
         unconfirmed: false,
+        followed: false,
     }
 }
 

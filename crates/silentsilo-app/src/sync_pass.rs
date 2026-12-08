@@ -2664,14 +2664,20 @@ async fn run_blob_sweep(
 
     // Earlier versions first: one is copied from `blobs/` before the sweep
     // below may delete it there.
-    keep_earlier_versions(state, host, silo, (target, store), &referenced, now).await;
+    let pending = keep_earlier_versions(state, host, silo, (target, store), &referenced, now).await;
 
-    // Only a candidate past its grace may go on this sweep.
-    let due: std::collections::HashSet<Uuid> = first_seen
-        .iter()
-        .filter(|(_, seen)| now - **seen >= BLOB_SWEEP_GRACE_SECS)
-        .map(|(id, _)| *id)
-        .collect();
+    // Only a candidate past its grace may go on this sweep, and never a
+    // version this copy should keep and does not hold yet under `versions/`
+    // (a copy that failed, or one past this sweep's share): `blobs/` is its
+    // only place there. Not knowing which those are, nothing goes.
+    let due: std::collections::HashSet<Uuid> = match &pending {
+        Some(pending) => first_seen
+            .iter()
+            .filter(|(id, seen)| now - **seen >= BLOB_SWEEP_GRACE_SECS && !pending.contains(id))
+            .map(|(id, _)| *id)
+            .collect(),
+        None => std::collections::HashSet::new(),
+    };
 
     let Ok(outcome) = sync::sweep_orphan_blobs(store, &referenced, &due).await else {
         return Ok(0);
@@ -2713,8 +2719,14 @@ async fn run_blob_sweep(
 /// Brings one copy's `versions/` in line with the silo's policy: the
 /// newest earlier versions of each file are copied there, and a version no
 /// longer wanted goes after the same grace as a blob. Content still
-/// referenced (a conflict copy holds an edit that lost) is never counted as
-/// a version. Housekeeping: failures are reported and the sweep carries on.
+/// referenced (a conflict copy holds an edit that lost, a stale device's
+/// record names an earlier edit again) is never counted as a version, and
+/// never deleted from `versions/`. Housekeeping: failures are reported and
+/// the sweep carries on.
+///
+/// Returns the versions this copy should keep and does not hold under
+/// `versions/` after this sweep, which the blob sweep must leave in
+/// `blobs/`; `None` when that could not be worked out.
 async fn keep_earlier_versions(
     state: &AppState,
     host: &dyn Host,
@@ -2722,7 +2734,7 @@ async fn keep_earlier_versions(
     target: (Uuid, &dyn ObjectStore),
     referenced: &std::collections::HashSet<Uuid>,
     now: i64,
-) {
+) -> Option<std::collections::HashSet<Uuid>> {
     let (target, store) = target;
     let settled =
         crate::versions::settle_policy(state, host, silo, &[(target, store)], false).await;
@@ -2734,56 +2746,68 @@ async fn keep_earlier_versions(
         });
     let newer_than = settled.policy.as_ref().and_then(|p| p.newer_than(now));
     let plan = {
-        let Ok(sessions) = state.sessions.lock() else {
-            return;
-        };
-        let Some(session) = sessions.get(&silo.id) else {
-            return;
-        };
+        let sessions = state.sessions.lock().ok()?;
+        let session = sessions.get(&silo.id)?;
         let (Ok(wanted), Ok(first_seen)) = (
             silentsilo_vfs::versions::versions_to_keep(&session.conn, keep, newer_than),
             silentsilo_vfs::snapshot::version_gc_first_seen(&session.conn, target),
         ) else {
-            return;
+            return None;
         };
-        let wanted: std::collections::HashSet<Uuid> =
-            wanted.difference(referenced).copied().collect();
+        let wanted: Vec<Uuid> = wanted
+            .into_iter()
+            .filter(|id| !referenced.contains(id))
+            .collect();
         (wanted, first_seen)
     };
     let (wanted, first_seen) = plan;
     // A policy from a later release may keep more than this build would.
     let due: std::collections::HashSet<Uuid> = first_seen
         .iter()
-        .filter(|(_, seen)| !settled.later && now - **seen >= BLOB_SWEEP_GRACE_SECS)
+        .filter(|(_, seen)| !settled.hold && now - **seen >= BLOB_SWEEP_GRACE_SECS)
         .map(|(id, _)| *id)
         .collect();
 
-    let outcome = match sync::versions::keep_versions(store, &silo.path, &wanted, &due).await {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            host.warn("versions", &format!("earlier versions not kept: {e}"));
-            return;
-        }
-    };
+    let outcome =
+        match sync::versions::keep_versions(store, &silo.path, &wanted, referenced, &due).await {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                host.warn("versions", &format!("earlier versions not kept: {e}"));
+                return Some(wanted.into_iter().collect());
+            }
+        };
     for (id, e) in &outcome.failed {
         host.warn("versions", &format!("version {id}: {e}"));
     }
+    let pending: std::collections::HashSet<Uuid> = wanted
+        .into_iter()
+        .filter(|id| !outcome.listed.contains_key(id))
+        .collect();
 
     let Ok(mut sessions) = state.sessions.lock() else {
-        return;
+        return Some(pending);
     };
     let Some(session) = sessions.get_mut(&silo.id) else {
-        return;
+        return Some(pending);
     };
     let gone: std::collections::HashSet<Uuid> = outcome.deleted.iter().copied().collect();
-    let seen = outcome
-        .candidates
-        .iter()
-        .filter(|id| !gone.contains(id))
-        .map(|id| (*id, first_seen.get(id).copied().unwrap_or(now)))
-        .collect();
+    // While deletions are held no grace is counted: once the hold lifts (a
+    // later release's policy no longer checks after a key rotation, a copy
+    // that could not be read answers again) every candidate waits the whole
+    // grace from then, rather than going at once.
+    let seen = if settled.hold {
+        std::collections::HashMap::new()
+    } else {
+        outcome
+            .candidates
+            .iter()
+            .filter(|id| !gone.contains(id))
+            .map(|id| (*id, first_seen.get(id).copied().unwrap_or(now)))
+            .collect()
+    };
     let _ = silentsilo_vfs::snapshot::set_version_gc_first_seen(&mut session.conn, target, &seen);
     crate::versions::record_bytes_held(session, target, outcome.bytes_held());
+    Some(pending)
 }
 
 /// Where a silo with no backup storage counts the grace of its local
@@ -2823,7 +2847,8 @@ fn prune_local_versions(state: &AppState, silo: &SiloEntry, now: i64) {
     let newer_than = policy.as_ref().and_then(|p| p.newer_than(now));
     let (Ok(referenced), Ok(wanted), Ok(versions), Ok(first_seen)) = (
         Vfs::new(session).referenced_blobs_with_attachments(),
-        silentsilo_vfs::versions::versions_to_keep(&session.conn, keep, newer_than),
+        silentsilo_vfs::versions::versions_to_keep(&session.conn, keep, newer_than)
+            .map(|v| v.into_iter().collect::<std::collections::HashSet<Uuid>>()),
         silentsilo_vfs::versions::version_blobs(&session.conn),
         silentsilo_vfs::snapshot::version_gc_first_seen(&session.conn, LOCAL_VERSIONS),
     ) else {

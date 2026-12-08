@@ -32,6 +32,7 @@ fn credential(id: &str, slot: u8) -> StoredFidoCredential {
         platform: false,
         revoked: false,
         unconfirmed: false,
+        followed: false,
     }
 }
 
@@ -641,4 +642,56 @@ async fn with_the_password_a_forged_removal_of_the_last_key_is_not_followed() {
         .await
         .unwrap();
     assert!(marks.proven.is_empty());
+}
+
+/// Audit, December 2026: a device that follows an unproven marker for a key
+/// that is not its last must not write it back with its own proof, or a
+/// device that the password opens follows the forgery for its last key.
+#[tokio::test]
+async fn audit_a_followed_forged_removal_is_not_proven_by_the_device_that_followed_it() {
+    let kek = silentsilo_crypto::generate_content_kek();
+    let dek = generate_dek();
+    let dir = tempfile::tempdir().unwrap();
+    let client = store(&dir);
+    let all = StoredFidoKeys {
+        keys: vec![
+            credential("aa11", 0),
+            credential("bb22", 1),
+            credential("cc33", 2),
+        ],
+    };
+    publish_key_envelopes(&client as &dyn ObjectStore, &all, true)
+        .await
+        .unwrap();
+
+    // The forger seals an unproven marker for the phone's only key.
+    let mut forger = all.clone();
+    forger.keys[0].revoked = true;
+    reconcile_key_envelopes(&client, &kek, &mut forger, 5, &Default::default())
+        .await
+        .unwrap();
+
+    // The laptop holds two other keys, so it follows; then a second pass.
+    let mut laptop = all.clone();
+    for now in [6, 7] {
+        let marks = revocation_marks_proven(&client, &kek, &dek).await.unwrap();
+        reconcile_key_envelopes_with(&client, &kek, &dek, &mut laptop, now, &marks, false)
+            .await
+            .unwrap();
+    }
+    assert!(laptop.keys[0].revoked);
+    let marks = revocation_marks_proven(&client, &kek, &dek).await.unwrap();
+    assert!(
+        !marks.proven.contains("aa11"),
+        "laundered into a proven marker"
+    );
+
+    // The phone, opened by the password, keeps its only key.
+    let mut phone = StoredFidoKeys {
+        keys: vec![credential("aa11", 0)],
+    };
+    let outcome = reconcile_key_envelopes_with(&client, &kek, &dek, &mut phone, 8, &marks, true)
+        .await
+        .unwrap();
+    assert!(outcome.revoked.is_empty(), "{outcome:?}");
 }

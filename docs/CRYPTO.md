@@ -371,6 +371,7 @@ One record per enrolled credential, stored locally alongside the vault:
 | `platform` | Whether it is a built-in authenticator (Windows Hello, Touch ID, a phone), which goes with the device |
 | `revoked` | A removed key, kept as a tombstone so every sync pass retries deleting its envelope from storage until storage confirms it; it opens nothing here |
 | `unconfirmed` | Local only, never published: taken in from storage and not yet used to unlock on this device, so it does not count as a way in |
+| `followed` | Local only, on a tombstone: removed because a marker without a proof under the current DEK said so. Its marker is never written back with this device's proof (core 1.14) |
 
 Each record independently wraps the same Master DEK, which is what lets any
 enrolled key open the vault on its own. Removing a key marks its record
@@ -898,7 +899,7 @@ obtains a copy of the bucket, reads all of the following without any key:
 | `audit/keys/<key id>.json` | The log's public key, its suite (X25519 or X-Wing), when it was made, whether it is an organisation's or a personal log (`scope`), and on an organisation's the credential ids of the keys that read it (`by`) |
 | `audit/policy.sealed` | That a policy exists, and when it changes; not what it says |
 | `versions/<uuid>.sslo` | An earlier version of a file, the same blob that was under `blobs/`: how many earlier versions are kept and the size of each, for as long as the silo keeps them. Its header carries the file id, which links it to the file's other versions |
-| `versions/policy.sealed` | That the silo has a policy for earlier versions, and when it changes; not the count or the age limit it sets |
+| `versions/policy.sealed` | That the silo has a policy for earlier versions, and when it changes; not the count or the age limit it sets, though storage can infer both over time: the most versions any file holds is the count, and versions of one age going together give the limit |
 
 None of this breaks the encryption, and none of it is unusual for a design
 that stores one object per change. It is listed because "the provider sees

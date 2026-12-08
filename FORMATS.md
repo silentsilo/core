@@ -36,7 +36,7 @@ Anything else needs a version discriminator first.
 | Activity log key | `audit/keys/<key id>.json` | `version: 1`, `silentsilo-audit/keyring.rs`; its `suite` is X25519 or, from core 1.13 for a personal log, X-Wing | As above; a newer version or suite is refused by name. A release before 1.13 goes on sealing to the X25519 key it pinned (`silentsilo-fixture/tests/audit_hybrid_on_old_clients.rs`) |
 | Activity log policy | `audit/policy.sealed` | `version: 1` inside a sealed payload under the content KEK, with an optional `auth` from core 1.10 | As above. A release before 1.10 reads the policy and ignores `auth` |
 | Earlier version | `versions/<blob id>.sslo` | A blob, byte for byte the one that was under `blobs/`, so `SSLO_VERSION` and its header as above. Its key is the one in that version's `ReplaceFileContent` or `AddFile` record (`content_versions`) | From core 1.14. At the root, which no release lists: every earlier one leaves it alone, never sweeps, checks or seeds it, and a seed it makes does not carry it (`silentsilo-fixture/tests/versions_untouched_by_old.rs`, over 1.0.0, 1.6.1, 1.10.0, 1.10.4 and 1.11.8) |
-| Versions policy | `versions/policy.sealed` | JSON with `kind: "versions-policy"` and `version: 1` inside a sealed payload under the content KEK, plus `auth` under a key derived from the vault DEK, `silentsilo-sync/versions.rs` | From core 1.14, under `versions/`, so as above. Holds the count of versions kept per file (`keep`) and an optional age limit. A build with it treats a policy that does not check as none (keep 10, no age limit), and one of this kind in a newer `version` as a reason to delete no version on that copy, leaving it in place |
+| Versions policy | `versions/policy.sealed` | JSON with `kind: "versions-policy"` and `version: 1` inside a sealed payload under the content KEK, plus `auth` under a key derived from the vault DEK, `silentsilo-sync/versions.rs` | From core 1.14, under `versions/`, so as above. Holds the count of versions kept per file (`keep`) and an optional age limit. A build with it treats a policy that does not check as none (keep 10, no age limit), and one of this kind in a newer `version` as a reason to delete no version on that copy, leaving it in place. Every `version` past 1 must carry `later_auth`, a tag over the version and `changed_at` under the same DEK-derived key (`later_policy_auth`), and a `changed_at` at most a day ahead: without both, a 1.14 build reads it as none: the defaults, or its own policy written over it when it holds one. An object too large to be a policy is none too. A copy whose policy cannot be read (an error, not an absence) is treated like one holding a later policy for that sweep, and while deletions are held there no grace is counted, so after a key rotation a later release has the whole grace to tag its policy again |
 
 ## Reading a backup from scratch
 
@@ -345,7 +345,11 @@ So the rule for anything reading these:
   it on save, which only makes the key count again. On a device the unlock
   password opens (core 1.12), a set that takes the last key is followed
   when every marker in it has a `proof` made with the current vault key;
-  a device that revokes writes its marker over one without. A recovery marker dated
+  a device that revokes writes its marker over one without. From core 1.14
+  a device that only followed a marker without a proof never writes it back
+  with one: `"followed": true` on the tombstone in `keys/fido.json`, local,
+  absent when false, dropped by a release that does not know it (which then
+  proves it as 1.12 and 1.13 did). A recovery marker dated
   more than a day ahead of the device's clock is ignored for the same
   reason: it would kill every code made from then on.
 - **A rotation leaves a proof** (core 1.10.0) before it re-seals anything:

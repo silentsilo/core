@@ -147,6 +147,21 @@ impl Device {
     }
 }
 
+/// A policy as a later release seals it: unknown fields, and the tag this
+/// build checks.
+fn later_policy(d: &Device) -> Vec<u8> {
+    let (kek, dek) = {
+        let sessions = d.state.sessions.lock().unwrap();
+        let s = &sessions[&d.silo.id];
+        (s.kek.clone(), s.dek.clone())
+    };
+    let auth = silentsilo_sync::versions::later_policy_auth(2, 5, &dek);
+    let later = format!(
+        r#"{{"kind":"versions-policy","version":2,"keep":200,"changed_at":5,"later_auth":"{auth}"}}"#
+    );
+    silentsilo_crypto::seal_with_key(later.as_bytes(), kek.as_bytes()).unwrap()
+}
+
 fn in_blobs(storage: &Path, blob: Uuid) -> bool {
     storage.join(format!("blobs/{blob}.sslo")).is_file()
 }
@@ -388,9 +403,7 @@ async fn a_policy_from_a_later_release_stops_deletions_and_stays() {
     assert_eq!(kept_of(storage.path(), &blobs[..12]), blobs[9..12].to_vec());
 
     // A later release keeps more, under a policy this build does not read.
-    let kek = a.state.sessions.lock().unwrap()[&a.silo.id].kek.clone();
-    let later = br#"{"kind":"versions-policy","version":2,"keep":200,"changed_at":5}"#;
-    let sealed = silentsilo_crypto::seal_with_key(later, kek.as_bytes()).unwrap();
+    let sealed = later_policy(&a);
     std::fs::write(storage.path().join("versions/policy.sealed"), &sealed).unwrap();
     // Stand-ins for what it kept that this build would not.
     let planted: Vec<Uuid> = blobs[..9].to_vec();
@@ -566,4 +579,198 @@ async fn backup_storage_added_later_takes_the_versions_the_device_kept() {
     }
     assert_eq!(a.saved(file, blobs[2]).await, b"v2");
     assert!(!version_available(&a.host, &a.silo, blobs[0]).await);
+}
+
+// ── Audit, December 2026: reproductions ──
+
+#[tokio::test]
+async fn audit_a_version_that_could_not_be_copied_is_not_swept_from_blobs() {
+    let storage = tempfile::tempdir().unwrap();
+    // Nothing can be written under versions/ on this copy.
+    std::fs::write(storage.path().join("versions"), b"not a folder").unwrap();
+    let (_a, _file, blobs) = edited_three_times(storage.path()).await;
+    for old in &blobs[..2] {
+        assert!(
+            in_blobs(storage.path(), *old),
+            "lost: swept before it was kept"
+        );
+    }
+}
+
+#[tokio::test]
+async fn audit_a_later_policy_that_cannot_be_read_still_stops_deletions() {
+    let storage = tempfile::tempdir().unwrap();
+    let a = Device::new(Uuid::new_v4(), None, storage.path());
+    set_policy_keep(&a.state, &a.silo, 3).unwrap();
+    let blobs = written_thirteen_times(&a).await;
+    a.pass().await;
+    let sealed = later_policy(&a);
+    let policy = storage.path().join("versions/policy.sealed");
+    std::fs::write(&policy, &sealed).unwrap();
+    let planted: Vec<Uuid> = blobs[..9].to_vec();
+    for blob in &planted {
+        std::fs::write(storage.path().join(format!("versions/{blob}.sslo")), b"x").unwrap();
+    }
+    a.pass().await;
+    a.age_graces();
+    // The policy object cannot be read on this pass.
+    let lock = Unreadable::new(&policy);
+    a.pass().await;
+    drop(lock);
+    for blob in &planted {
+        assert!(
+            in_versions(storage.path(), *blob),
+            "deleted on a read error"
+        );
+    }
+}
+
+#[tokio::test]
+async fn audit_content_current_again_is_not_deleted_from_versions() {
+    let storage = tempfile::tempdir().unwrap();
+    let (a, file, blobs) = edited_three_times(storage.path()).await;
+    assert!(!in_blobs(storage.path(), blobs[0]));
+    // A record from a stale device names the old content again.
+    let old = a.with(|_, conn| {
+        silentsilo_vfs::versions::file_versions(conn, file)
+            .unwrap()
+            .into_iter()
+            .find(|v| v.blob_id == blobs[0])
+            .unwrap()
+    });
+    a.with(|vfs, _| {
+        vfs.replace_content(
+            file,
+            old.blob_id,
+            old.size_bytes,
+            &old.content_hash,
+            old.mime_type.as_deref(),
+            &old.blob_key,
+        )
+        .unwrap()
+    });
+    a.pass().await;
+    a.age_graces();
+    a.pass().await;
+    a.age_graces();
+    a.pass().await;
+    a.drop_from_cache(blobs[0]);
+    assert_eq!(a.read(file).await, b"one");
+}
+
+#[tokio::test]
+async fn audit_a_policy_dated_ahead_on_one_device_does_not_split_the_silo() {
+    let storage = tempfile::tempdir().unwrap();
+    let a = Device::new(Uuid::new_v4(), None, storage.path());
+    // Chosen while this device's clock was two years ahead.
+    let ahead = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 2 * 365 * 86_400;
+    let dek = a.state.sessions.lock().unwrap()[&a.silo.id].dek.clone();
+    let policy = silentsilo_sync::versions::VersionsPolicy::new(50, None, ahead, &dek);
+    a.with(|vfs, _| vfs.set_meta("versions_policy", &policy.to_json()).unwrap());
+    a.pass().await;
+    let vault_id = a.state.sessions.lock().unwrap()[&a.silo.id].vault_id;
+    let b = Device::new(vault_id, Some(&a), storage.path());
+    b.pass().await;
+    assert_eq!(policy_keep(&b.state, &b.silo).unwrap(), 50);
+}
+
+#[tokio::test]
+async fn audit_a_failed_save_leaves_the_file_it_would_replace() {
+    let storage = tempfile::tempdir().unwrap();
+    let (a, file, blobs) = edited_three_times(storage.path()).await;
+    // Storage serves something under that version's name that does not open.
+    let path = storage.path().join(format!("versions/{}.sslo", blobs[0]));
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("report.txt");
+    std::fs::write(&dest, b"precious").unwrap();
+    assert!(
+        save_version_to(&a.state, &a.host, &a.silo, file, blobs[0], &dest)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), b"precious");
+}
+
+/// Keeps a file from being read while it lives: held open with no sharing
+/// on Windows, its permissions taken away elsewhere.
+struct Unreadable {
+    #[cfg(windows)]
+    _file: std::fs::File,
+    #[cfg(unix)]
+    path: PathBuf,
+}
+
+impl Unreadable {
+    fn new(path: &Path) -> Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .unwrap();
+            Self { _file: file }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            Self {
+                path: path.to_path_buf(),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o644));
+    }
+}
+
+#[tokio::test]
+async fn audit_after_a_hold_the_grace_starts_over() {
+    let storage = tempfile::tempdir().unwrap();
+    let a = Device::new(Uuid::new_v4(), None, storage.path());
+    set_policy_keep(&a.state, &a.silo, 3).unwrap();
+    let blobs = written_thirteen_times(&a).await;
+    a.pass().await;
+    let policy = storage.path().join("versions/policy.sealed");
+    std::fs::write(&policy, later_policy(&a)).unwrap();
+    let planted: Vec<Uuid> = blobs[..9].to_vec();
+    for blob in &planted {
+        std::fs::write(storage.path().join(format!("versions/{blob}.sslo")), b"x").unwrap();
+    }
+    a.pass().await;
+    a.age_graces();
+    a.pass().await;
+    // The later policy stops checking (a key rotation it has not caught up
+    // with): the hold lifts, and the grace counts from now.
+    std::fs::remove_file(&policy).unwrap();
+    a.pass().await;
+    for blob in &planted {
+        assert!(
+            in_versions(storage.path(), *blob),
+            "deleted as the hold lifted"
+        );
+    }
+    a.age_graces();
+    a.pass().await;
+    for blob in &planted {
+        assert!(
+            !in_versions(storage.path(), *blob),
+            "kept past a grace with no hold"
+        );
+    }
 }

@@ -104,6 +104,8 @@ pub mod codes {
     pub const FILE_RENAMED: u16 = 37;
     /// From core 1.10.
     pub const FOLDER_CREATED: u16 = 38;
+    /// From core 1.14: an earlier version of a file made its content again.
+    pub const FILE_VERSION_RESTORED: u16 = 39;
 
     pub const PASSWORDS_IMPORTED: u16 = 40;
     pub const PASSWORDS_EXPORTED: u16 = 41;
@@ -125,6 +127,9 @@ pub mod codes {
 
     pub const DEVICE_JOINED: u16 = 70;
     pub const SILO_REPAIRED: u16 = 71;
+    /// From core 1.14: how many earlier versions of files are kept, or for
+    /// how long.
+    pub const VERSIONS_POLICY_CHANGED: u16 = 72;
 }
 
 /// What a code is called on screen and in an export. A code this build does
@@ -156,6 +161,7 @@ pub fn describe(code: u16) -> String {
         FILE_MOVED => "Moved",
         FILE_RENAMED => "Renamed",
         FOLDER_CREATED => "Folder created",
+        FILE_VERSION_RESTORED => "Earlier version of a file restored",
         PASSWORDS_IMPORTED => "Passwords imported",
         PASSWORDS_EXPORTED => "Passwords exported",
         KEY_ADDED => "Key added",
@@ -171,6 +177,7 @@ pub fn describe(code: u16) -> String {
         SEGMENTS_EXPIRED => "Old log segments removed",
         DEVICE_JOINED => "Device joined",
         SILO_REPAIRED => "Silo repaired",
+        VERSIONS_POLICY_CHANGED => "Kept file versions changed",
         _ => return format!("Unknown event {code}"),
     };
     known.to_string()
@@ -230,6 +237,7 @@ mod tests {
             (FILE_MOVED, 36),
             (FILE_RENAMED, 37),
             (FOLDER_CREATED, 38),
+            (FILE_VERSION_RESTORED, 39),
             (PASSWORDS_IMPORTED, 40),
             (PASSWORDS_EXPORTED, 41),
             (KEY_ADDED, 50),
@@ -245,6 +253,7 @@ mod tests {
             (SEGMENTS_EXPIRED, 63),
             (DEVICE_JOINED, 70),
             (SILO_REPAIRED, 71),
+            (VERSIONS_POLICY_CHANGED, 72),
         ];
         for (code, number) in pinned {
             assert_eq!(code, number);

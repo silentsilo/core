@@ -396,7 +396,11 @@ format and the tests on older releases.
   in (`reconcile_key_envelopes_with`). Only for markers that carry a proof
   under the current vault key, though: the content key they are sealed
   under never rotates, and a forged set would swap every key for a typed
-  password. "A password here" is an envelope in the silo folder that passes
+  password. A device that follows a marker without a proof (one that is not
+  its last key) marks the tombstone `followed` and never writes that marker
+  back with its own proof; before 1.14 it did, and a forged marker for the
+  phone's only key came out proven from the laptop that followed it.
+  "A password here" is an envelope in the silo folder that passes
   its tags, so one planted there counts for nothing. An empty keys file is
   never written; it reads as broken. One that cannot be read is left alone,
   not taken for empty.
@@ -729,9 +733,19 @@ which survives compaction for edited files.
   `blobs/` on that copy (`ObjectStore::copy`: in place on S3, WebDAV and a
   folder, through this device elsewhere). Content gone from both before any
   device of this release saw the edit is reported unavailable, not invented.
+  Copies go newest first, at most 200 a sweep: an upgraded silo has many
+  versions an older release already swept, wanted and in no copy, and tried
+  first they would take every sweep's share for good.
+- The blob sweep that follows never deletes from `blobs/` a version the
+  copy should keep and does not hold under `versions/` yet (a copy that
+  failed, one past the sweep's share), and deletes nothing when that set
+  could not be worked out: `blobs/` is then its only place.
 - A version no longer wanted goes after the blob sweep's grace, counted per
   copy in `version_gc_seen` (local bookkeeping, like `blob_gc_seen`). The
-  sweep never deletes a wanted one, and never touches `blobs/` for it.
+  sweep never deletes a wanted one, never one a file points at again (a
+  stale device's record naming an earlier edit), and never touches `blobs/`
+  for it. Content a file points at that `blobs/` lacks is fetched and put
+  back from `versions/` too (`fetch_blob`, `restore_missing_blobs`).
 - The count and the age limit are the silo's, in `versions/policy.sealed`:
   sealed under the content KEK, tagged under a key derived from the vault
   DEK, newest believable one wins across copies and this device's remembered
@@ -742,7 +756,24 @@ which survives compaction for edited files.
 - A policy of this kind in a later `version` (`CopyPolicy::Later`) is left on
   the copy, and the sweep deletes no version there while it stands: that
   release may keep more than this one would. A build that read it as none
-  would delete down to its own default.
+  would delete down to its own default. It counts only with `later_auth`
+  under the current DEK, or whoever once held the content key could stop
+  every deletion for good. A copy whose policy cannot be read (an error, not
+  an absence) is held the same way for that sweep: it may be one of these.
+  An object too large to be a policy is none, or a storage writer could
+  hold every copy for good. While a copy is held no grace is counted there,
+  so when the hold lifts (a rotation the later release has not caught up
+  with) every candidate waits the whole grace from then.
+- A policy this device chose with its clock far ahead is dated now, once,
+  when next read with the clock right (`local_policy`): every other device
+  reads one dated more than a day ahead as none, and the copies went back
+  and forth between it and theirs. Dated now, it wins over a choice made
+  elsewhere in between; the real order is not known. A choice made while a pass reads the copies is not written
+  over by what the pass found.
+- The age limit compares each version's date, by the clock of the device
+  that wrote it, with the sweeping device's clock. A device whose clock is
+  far behind writes versions that look old at once, and one far ahead
+  sweeps early; only with a limit set, and only after the grace.
 - A silo with no backup storage keeps every earlier content in this
   device's cache, since nothing else deletes it there. Once a day the pass
   (`prune_local_versions`, run where it would return early for want of a
@@ -875,7 +906,7 @@ sealed object, or a new reader of an old kind, comes with that test.
 | `inbox/keys/*.sealed` | `load_inbox_keys` | `key_id == name`, version 1 | `inbox.rs` `an_inbox_key_moved_under_another_name_opens_nothing` |
 | `inbox/senders/*.sealed` | `load_senders` | `sender_id == name`, version 1 | `inbox.rs` `a_sender_moved_under_another_name_sends_nothing` |
 | `recovery.env`, `keys/recovery.json` | `unwrap_with_code`, `is_authentic` | the wrapped DEK opens only under the code's key; the tag covers it | vault `recovery.rs` `a_security_keys_wrapping_moved_into_the_envelope_opens_nothing` |
-| `versions/policy.sealed` | `read_versions_policy`, `settle_policy` | one per silo; `kind` must be `versions-policy` with unknown fields refused, so other KEK-sealed kinds do not parse; `auth` under the DEK covers every field; one that does not check is no policy (the defaults); a later `version` deletes nothing | sync `versions.rs` `another_object_sealed_under_the_kek_moved_there_is_not_a_policy`, `a_policy_that_does_not_check_is_no_policy`, `the_tag_covers_the_count`, `a_policy_from_a_later_release_is_reported_as_such`; app `versions.rs` `a_policy_from_a_later_release_stops_deletions_and_stays` |
+| `versions/policy.sealed` | `read_versions_policy`, `settle_policy` | one per silo; `kind` must be `versions-policy` with unknown fields refused, so other KEK-sealed kinds do not parse; `auth` under the DEK covers every field; one that does not check is no policy (the defaults); a later `version` deletes nothing, only with `later_auth` under the DEK; one that cannot be read deletes nothing on that sweep | sync `versions.rs` `another_object_sealed_under_the_kek_moved_there_is_not_a_policy`, `a_policy_that_does_not_check_is_no_policy`, `the_tag_covers_the_count`, `a_policy_from_a_later_release_is_reported_as_such`; app `versions.rs` `a_policy_from_a_later_release_stops_deletions_and_stays` |
 | `versions/*.sslo` | `fetch_version_to_file`, `keep_versions` (cached copy), seed | the blob header must name the id in the key; the version's key from `content_versions` authenticates the content | sync `versions.rs` `another_blob_under_a_versions_name_is_refused`, `a_cached_file_that_is_not_that_blob_is_not_sent` |
 | `audit/policy.sealed` | `read_audit_policy`, `settle_audit_policy` | one per silo; other KEK-sealed kinds do not parse and are an error; `auth` under the DEK covers every field | audit `keyring.rs` `a_sealed_object_of_another_kind_is_not_a_policy`, `a_policy_s_tag_checks_under_its_dek_only_and_covers_every_field` |
 | `audit/keys/*.json` (wrapped private key inside) | `read_audit_key`, `AuditKey::unwrap_with`, `read_silo_keys` | `key_id == name`; the private key must give the entry's public key | sync `audit_log.rs` `a_log_key_moved_under_another_keys_name_is_refused`, audit `keyring.rs` `a_private_key_moved_under_another_log_keys_entry_is_refused` |

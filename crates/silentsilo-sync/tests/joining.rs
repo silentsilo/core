@@ -56,6 +56,7 @@ fn credential(id: &str, slot: u8, label: &str) -> StoredFidoCredential {
         platform: false,
         revoked: false,
         unconfirmed: false,
+        followed: false,
     }
 }
 

@@ -469,6 +469,7 @@ mod tests {
                 platform: false,
                 revoked: false,
                 unconfirmed: false,
+                followed: false,
             }],
         }
     }

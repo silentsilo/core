@@ -137,6 +137,7 @@ impl Device {
                     platform: false,
                     revoked: false,
                     unconfirmed: false,
+                    followed: false,
                 })
                 .collect()
         };

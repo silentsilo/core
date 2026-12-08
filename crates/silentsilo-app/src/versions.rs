@@ -6,7 +6,7 @@
 use silentsilo_core::FileEntry;
 use silentsilo_store::ObjectStore;
 use silentsilo_sync::versions::{
-    CopyPolicy, VersionsPolicy, fetch_version_to_file, write_versions_policy,
+    CopyPolicy, MAX_POLICY_AHEAD_SECS, VersionsPolicy, fetch_version_to_file, write_versions_policy,
 };
 use silentsilo_vault::SiloEntry;
 use silentsilo_vfs::Vfs;
@@ -143,10 +143,20 @@ pub(crate) fn record_bytes_held(
 }
 
 /// The policy this device holds, tagged under the current DEK: one written
-/// under a key since rotated away is the same choice, tagged again.
+/// under a key since rotated away is the same choice, tagged again. One dated
+/// past what another device would believe (chosen with this device's clock
+/// far ahead) is dated now instead, and kept so: every other device would
+/// read it as no policy, and the copies would go back and forth between it
+/// and theirs.
 pub(crate) fn local_policy(session: &silentsilo_vault::VaultSession) -> Option<VersionsPolicy> {
     let raw = Vfs::new(session).get_meta(POLICY_META).ok().flatten()?;
     let policy = VersionsPolicy::from_json(&raw)?;
+    let now = now_secs();
+    if policy.changed_at > now.saturating_add(MAX_POLICY_AHEAD_SECS) {
+        let dated = VersionsPolicy::new(policy.keep, policy.max_age_days, now, &session.dek);
+        let _ = save_local_policy(session, &dated);
+        return Some(dated);
+    }
     Some(policy.retagged(&session.dek))
 }
 
@@ -168,11 +178,12 @@ pub(crate) fn policy_unsent(session: &silentsilo_vault::VaultSession) -> bool {
 }
 
 /// What [`settle_policy`] found: the policy in force (`None` when the silo
-/// has none: the defaults), and whether a copy holds one from a later
-/// release, on which nothing may be deleted.
+/// has none: the defaults), and whether nothing may be deleted on these
+/// copies: one holds a policy from a later release, or one could not be
+/// read and may hold such a policy.
 pub(crate) struct Settled {
     pub policy: Option<VersionsPolicy>,
-    pub later: bool,
+    pub hold: bool,
 }
 
 /// Takes in the newest policy among this device's and the copies', and
@@ -190,7 +201,7 @@ pub(crate) async fn settle_policy(
 ) -> Settled {
     let none = Settled {
         policy: None,
-        later: false,
+        hold: true,
     };
     let now = now_secs();
     let Some((kek, dek, local)) = state.sessions.lock().ok().and_then(|sessions| {
@@ -206,6 +217,7 @@ pub(crate) async fn settle_policy(
     let mut read = Vec::new();
     let mut answered = Vec::new();
     let mut later_copies = 0;
+    let mut unread = 0;
     for (id, store) in stores {
         match silentsilo_sync::versions::read_versions_policy(*store, &kek, &dek, now).await {
             Ok(CopyPolicy::Later) => later_copies += 1,
@@ -214,17 +226,17 @@ pub(crate) async fn settle_policy(
                 answered.push((*id, *store, held.clone()));
                 read.extend(held);
             }
-            Err(e) => host.warn("versions", &format!("policy not read: {e}")),
+            Err(e) => {
+                unread += 1;
+                host.warn("versions", &format!("policy not read: {e}"));
+            }
         }
     }
-    let later = later_copies > 0;
+    let hold = later_copies + unread > 0;
     let Some(newest) =
         silentsilo_sync::versions::newest_policy(local.clone().into_iter().chain(read))
     else {
-        return Settled {
-            policy: None,
-            later,
-        };
+        return Settled { policy: None, hold };
     };
 
     let mut all_sent = answered.len() + later_copies == stores.len();
@@ -241,6 +253,17 @@ pub(crate) async fn settle_policy(
     if let Ok(sessions) = state.sessions.lock()
         && let Some(session) = sessions.get(&silo.id)
     {
+        // A choice made here while the copies were read is newer than
+        // anything this pass found, and still to be sent.
+        let now_held = local_policy(session);
+        if now_held != local
+            && let Some(chosen) = now_held.filter(|p| p.changed_at >= newest.changed_at)
+        {
+            return Settled {
+                policy: Some(chosen),
+                hold,
+            };
+        }
         if local.as_ref() != Some(&newest) {
             let _ = save_local_policy(session, &newest);
         }
@@ -253,7 +276,7 @@ pub(crate) async fn settle_policy(
     }
     Settled {
         policy: Some(newest),
-        later,
+        hold,
     }
 }
 
@@ -344,13 +367,12 @@ pub async fn save_version_to(
             .map_err(|e| format!("could not download this version: {e}"))?;
         fetched.clone()
     };
+    // On failure `decrypt_file` leaves `dest` as it was: a file the user
+    // chose to replace is still theirs.
     let result =
         silentsilo_crypto::decrypt_file(&source, dest, &key, blob_id, &version.content_hash);
     let _ = std::fs::remove_file(&fetched);
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(dest);
-        return Err(e.to_string());
-    }
+    result.map_err(|e| e.to_string())?;
     Ok(version)
 }
 
@@ -367,13 +389,16 @@ pub async fn restore_version(
 ) -> Result<FileEntry, String> {
     let scratch = open_scratch_dir(&silo.path);
     silentsilo_vault::create_private_dir(&scratch).map_err(|e| e.to_string())?;
+    // EFS where Windows has it, as for every file opened from the silo.
+    silentsilo_vault::encrypt_scratch_dir(&scratch);
     let plain = scratch.join(format!("restore-{}", Uuid::new_v4()));
     let version = save_version_to(state, host, silo, file_id, blob_id, &plain).await;
     let result = match version {
         Ok(version) => seal_and_replace(state, silo, file_id, &plain, version.mime_type.as_deref()),
         Err(e) => Err(e),
     };
-    let _ = std::fs::remove_file(&plain);
+    // Plaintext: shredded, as every decrypted copy is.
+    silentsilo_vault::shred_path(&plain);
     result
 }
 

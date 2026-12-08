@@ -947,6 +947,7 @@ pub fn enrol_device_key(
         platform: key.kind != silentsilo_vault::KIND_FIDO2,
         revoked: false,
         unconfirmed: false,
+        followed: false,
     };
     keys.keys.push(stored.clone());
     if first {

@@ -334,7 +334,7 @@ pub async fn reconcile_key_envelopes(
         marked.extend(open_marker(bytes, kek, id))
     })
     .await?;
-    publish_own_revocations(client, kek, local, now, None, &mut marked).await?;
+    publish_own_revocations(client, kek, local, now, None, &mut marked, None).await?;
     let everywhere: HashSet<String> = marked.union(marked_elsewhere).cloned().collect();
     let mut outcome = merge(local, published, &everywhere, &HashSet::new(), false);
     outcome.marked = marked;
@@ -364,9 +364,19 @@ pub async fn reconcile_key_envelopes_with(
     })
     .await?;
     // A marker already there without this vault key's proof (an earlier
-    // build's, or a forged one) is written over with one that has it.
+    // build's, or a forged one) is written over with one that has it, for a
+    // removal made here; one this device only followed is left as it is.
     let mut proven_here = marks.proven.clone();
-    publish_own_revocations(client, kek, local, now, Some(dek), &mut proven_here).await?;
+    publish_own_revocations(
+        client,
+        kek,
+        local,
+        now,
+        Some(dek),
+        &mut proven_here,
+        Some(&marks.all),
+    )
+    .await?;
     let marked: HashSet<String> = marks.all.union(&proven_here).cloned().collect();
     let everywhere: HashSet<String> = marked.union(&marked_elsewhere.all).cloned().collect();
     let proven: HashSet<String> = proven_here
@@ -416,7 +426,9 @@ async fn read_keys(
 
 /// This device's own revocations, published before anything else so they
 /// reach storage even if the rest of the pass fails. With `dek`, each
-/// carries its proof.
+/// carries its proof, except a removal this device only followed
+/// ([`StoredFidoCredential::followed`]): that one is published without, and
+/// not at all where `present` says a marker already stands.
 async fn publish_own_revocations(
     client: &dyn ObjectStore,
     kek: &ContentKek,
@@ -424,16 +436,22 @@ async fn publish_own_revocations(
     now: i64,
     dek: Option<&MasterDek>,
     marked: &mut HashSet<String>,
+    present: Option<&HashSet<String>>,
 ) -> Result<(), SyncError> {
     for key in local.keys.iter().filter(|k| k.revoked) {
-        if marked.contains(&key.credential_id) {
+        if marked.contains(&key.credential_id)
+            || (key.followed && present.is_some_and(|p| p.contains(&key.credential_id)))
+        {
             continue;
         }
+        let proof = dek
+            .filter(|_| !key.followed)
+            .map(|dek| proof_for(dek, &key.credential_id, now).to_hex().to_string());
         let marker = RevocationMarker {
             version: MARKER_VERSION,
             credential_id: key.credential_id.clone(),
             revoked_at: now,
-            proof: dek.map(|dek| proof_for(dek, &key.credential_id, now).to_hex().to_string()),
+            proof,
         };
         let json = serde_json::to_vec(&marker).map_err(|e| SyncError::Vault(e.to_string()))?;
         let sealed = seal_with_key(&json, kek.as_bytes())?;
@@ -487,6 +505,7 @@ fn merge(
         for key in local.keys.iter_mut() {
             if follows(key) {
                 key.revoked = true;
+                key.followed = !proven.contains(&key.credential_id);
                 outcome.revoked.push(key.credential_id.clone());
             }
         }
@@ -539,6 +558,7 @@ mod tests {
             platform: false,
             revoked: false,
             unconfirmed: false,
+            followed: false,
         }
     }
 

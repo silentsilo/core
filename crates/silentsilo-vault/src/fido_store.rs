@@ -213,6 +213,13 @@ pub struct StoredFidoCredential {
     /// not know the field drops it, which only makes the key count again.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unconfirmed: bool,
+    /// Removed here because a marker in storage said so, one without a proof
+    /// under the current DEK: this device never writes that removal back with
+    /// its own proof, or a forged marker for one key would come out proven
+    /// and be followed where it takes the last key. Local only, like
+    /// `unconfirmed`; a release that does not know the field drops it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub followed: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -544,6 +551,7 @@ mod tests {
             platform: false,
             revoked: false,
             unconfirmed: false,
+            followed: false,
         }
     }
 

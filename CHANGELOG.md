@@ -40,6 +40,32 @@ release lists. No format version changed.
 - `silentsilo-fixture/tests/versions_untouched_by_old.rs`: core 1.0.0,
   1.6.1, 1.10.0, 1.10.4 and 1.11.8 check, compact, sweep and seed a copy with
   `versions/` and leave it byte for byte.
+- Activity log codes 39 (an earlier version of a file restored) and 72
+  (kept file versions changed).
+
+### Fixed (audit, December 2026)
+
+- Versions are copied newest first: old content an earlier release swept,
+  wanted and in no copy, took every sweep's share and new versions were
+  never copied. The blob sweep no longer deletes from `blobs/` a version not
+  yet under `versions/`.
+- A version a file points at again is never deleted from `versions/`, and
+  `fetch_blob` and `restore_missing_blobs` take content from there.
+- A copy whose policy cannot be read deletes no version on that sweep, like
+  one with a policy from a later release; that one now needs `later_auth`
+  under the vault DEK. No grace is counted while deletions are held, and an
+  object too large to be a policy is none. A policy dated far ahead on this device is dated now.
+  A choice made during a pass is not written over.
+- `save_version_to` no longer deletes the file it would replace when the
+  decrypt fails. `restore_version` shreds its plaintext.
+- `version_id_from_key` takes only the canonical name; `bytes_held`
+  saturates.
+- A device that follows a key removal marker without a proof no longer
+  writes it back with its own (`followed` on the tombstone): a forged marker
+  for one key came out proven and a device the password opens followed it
+  for its last key. Since core 1.12.
+- The decrypt temp file is created new, after removing whatever stands at
+  its name, so a link planted there is not followed.
 
 ## [1.13.0] - post-quantum
 
