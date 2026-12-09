@@ -12,37 +12,60 @@ use std::path::{Path, PathBuf};
 use silentsilo_fixture::{FIXTURE_CODE, store_dir};
 use uuid::Uuid;
 
-/// A rich silo written now, plus `versions/`: a copy of every blob under the
-/// same name, and a policy object. Returns the storage folder and what
-/// `versions/` holds.
+/// A rich silo written now, which holds a version, a policy, a role and a
+/// device mark as this build writes them, plus a copy of every current blob
+/// under `versions/` and a mark that is noise. Returns the storage folder and
+/// what `versions/` and `destination/` hold.
 async fn rich_with_versions() -> (tempfile::TempDir, PathBuf, Vec<(String, Vec<u8>)>) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("silo");
     silentsilo_fixture::create_rich(&root).await.unwrap();
     let storage = store_dir(&root);
     let mut versions = Vec::new();
+    for prefix in ["versions", "destination", "destination/devices"] {
+        for entry in std::fs::read_dir(storage.join(prefix)).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().is_file() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                versions.push((
+                    format!("{prefix}/{name}"),
+                    std::fs::read(entry.path()).unwrap(),
+                ));
+            }
+        }
+    }
+    for wrote in [
+        "versions/policy.sealed",
+        "destination/role.sealed",
+        "destination/devices/",
+    ] {
+        assert!(
+            versions.iter().any(|(key, _)| key.starts_with(wrote)),
+            "the rich fixture wrote no {wrote}"
+        );
+    }
+    let mut added = Vec::new();
     for entry in std::fs::read_dir(storage.join("blobs")).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.ends_with(".sslo") {
-            versions.push((
+            added.push((
                 format!("versions/{name}"),
                 std::fs::read(entry.path()).unwrap(),
             ));
         }
     }
-    assert!(!versions.is_empty(), "the rich fixture has no content");
-    versions.push(("versions/policy.sealed".to_string(), vec![7; 64]));
-    versions.push(("destination/role.sealed".to_string(), vec![8; 64]));
-    versions.push((
+    assert!(!added.is_empty(), "the rich fixture has no content");
+    added.push((
         format!("destination/devices/{}.sealed", Uuid::from_u128(1)),
         vec![9; 64],
     ));
-    for (key, bytes) in &versions {
+    for (key, bytes) in &added {
         let path = storage.join(key);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
     }
+    versions.extend(added);
     (dir, storage, versions)
 }
 
@@ -69,7 +92,14 @@ fn assert_versions_intact(storage: &Path, versions: &[(String, Vec<u8>)], who: &
     let marks = std::fs::read_dir(storage.join("destination/devices"))
         .unwrap()
         .count();
-    assert_eq!(marks, 1, "{who} added or removed objects in destination/");
+    assert_eq!(
+        marks,
+        versions
+            .iter()
+            .filter(|(key, _)| key.starts_with("destination/devices/"))
+            .count(),
+        "{who} added or removed objects in destination/"
+    );
 }
 
 macro_rules! leaves_versions_alone {
