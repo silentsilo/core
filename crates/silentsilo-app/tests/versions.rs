@@ -989,3 +989,70 @@ async fn two_photos_named_alike_are_two_files_not_a_version() {
     assert_eq!(a.read(first.id).await, b"first");
     assert_eq!(history(&a, first.id).len(), 1);
 }
+
+#[tokio::test]
+async fn a_computer_that_joins_with_the_recovery_code_lists_the_earlier_versions() {
+    // Saved three times on one computer, then a second one joins from the
+    // same storage with the recovery code, before any daily sweep has copied
+    // a version to `versions/`.
+    let storage = tempfile::tempdir().unwrap();
+    let a = Device::new(Uuid::new_v4(), None, storage.path());
+    let code = {
+        let sessions = a.state.sessions.lock().unwrap();
+        let s = &sessions[&a.silo.id];
+        let (code, envelope) = silentsilo_vault::create_recovery_envelope(&s.dek, &s.kek).unwrap();
+        silentsilo_vault::save_recovery_envelope(&a.silo.path, &envelope).unwrap();
+        code
+    };
+    let mut blobs = Vec::new();
+    let mut file = Uuid::nil();
+    for text in ["one", "two", "three"] {
+        let (id, blob) = a.import("notes.txt", text.as_bytes());
+        file = id;
+        blobs.push(blob);
+        run_sync_pass(&a.state, &a.host, &a.silo).await.unwrap();
+    }
+    assert!(
+        !storage.path().join("versions").exists()
+            || std::fs::read_dir(storage.path().join("versions"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .all(|e| e.file_name() == "policy.sealed"),
+        "this is about versions not yet copied"
+    );
+
+    let store = silentsilo_store::FolderStore::new(storage.path().to_path_buf());
+    let joined = silentsilo_app::flows::recovery_join_begin(&store, &code)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("silo");
+    let session =
+        silentsilo_app::flows::recovery_join_provision(&store, &joined, root.clone(), "secret-b")
+            .await
+            .unwrap();
+    let plan = silentsilo_sync::fetch_join_plan_reporting(&store, joined.dek(), &mut |_, _| {})
+        .await
+        .unwrap();
+    let session = silentsilo_app::flows::join_finish(session, plan).unwrap().0;
+    let silo = SiloEntry {
+        id: Uuid::new_v4(),
+        name: "Mac".into(),
+        path: root,
+        last_opened: 0,
+        auto_lock_minutes: None,
+    };
+    let state = AppState::default();
+    state.open_session(&a.host, silo.id, session).unwrap();
+    run_sync_pass(&state, &a.host, &silo).await.unwrap();
+
+    let versions = list_versions(&state, &silo, file).unwrap();
+    let order: Vec<Uuid> = versions.iter().map(|v| v.blob_id).collect();
+    assert_eq!(order, vec![blobs[2], blobs[1], blobs[0]]);
+    let available = available_versions(&a.host, &silo, &versions).await;
+    assert_eq!(
+        available.len(),
+        3,
+        "the earlier versions read as not available"
+    );
+}

@@ -746,8 +746,12 @@ the next day.
 ### Earlier versions
 
 An edit leaves the old content unreferenced, and the sweep above deletes it
-from `blobs/` after its grace. Before that, the same daily sweep copies it to
-`versions/<blob id>.sslo` on every copy that allows deletes
+from `blobs/` after its grace. Before that, the same sweep copies it to
+`versions/<blob id>.sslo` on every copy that allows deletes. The sweep is
+daily, and due again an hour after the last one when an edit has left an
+earlier version since (`snapshot::sweep_due_or_edited`, compared with the
+newest edit recorded at that sweep): a version reaches every copy within
+the hour rather than living on the editing device alone until the next day
 (`keep_earlier_versions` in `silentsilo-app`, `silentsilo_sync::versions`):
 the same bytes under the same id, so the header and the key in that
 version's record still open it. Nothing about a version is new state: which

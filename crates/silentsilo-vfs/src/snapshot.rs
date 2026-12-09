@@ -1324,6 +1324,51 @@ pub fn sweep_due(
     Ok(now - last >= interval_seconds)
 }
 
+fn edits_at_sweep_key(target: Uuid) -> String {
+    format!("sweep_edits:{target}")
+}
+
+/// The newest edit this device holds: the last content record that replaced
+/// another. Compared with what it was at a copy's last sweep, it says
+/// whether an earlier version has appeared since.
+fn newest_edit(conn: &Connection) -> CoreResult<i64> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(rowid), 0) FROM content_versions WHERE replaces IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(db)
+}
+
+/// [`sweep_due`], or due sooner, after `soon_seconds`, when an edit has left
+/// an earlier version since the copy's last sweep: it reaches `versions/`
+/// that day rather than living on the editing device alone until the next.
+pub fn sweep_due_or_edited(
+    conn: &Connection,
+    target: Uuid,
+    now: i64,
+    interval_seconds: i64,
+    soon_seconds: i64,
+) -> CoreResult<bool> {
+    if sweep_due(conn, target, now, interval_seconds)? {
+        return Ok(true);
+    }
+    if !sweep_due(conn, target, now, soon_seconds)? {
+        return Ok(false);
+    }
+    let at_sweep: Option<i64> = conn
+        .query_row(
+            "SELECT value FROM vault_meta WHERE key = ?1",
+            [edits_at_sweep_key(target)],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(db)?
+        .and_then(|v| v.parse().ok());
+    // Unequal, not greater: a rebuild numbers the rows again.
+    Ok(at_sweep != Some(newest_edit(conn)?))
+}
+
 const RECEIVED_THROUGH: &str = "received_through";
 
 /// The highest Lamport value storage listed at a fetch that read everything
@@ -1481,6 +1526,12 @@ pub fn record_sweep(conn: &Connection, target: Uuid, now: i64) -> CoreResult<()>
         "INSERT INTO vault_meta(key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![sweep_at_key(target), now.to_string()],
+    )
+    .map_err(db)?;
+    conn.execute(
+        "INSERT INTO vault_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![edits_at_sweep_key(target), newest_edit(conn)?.to_string()],
     )
     .map_err(db)?;
     Ok(())

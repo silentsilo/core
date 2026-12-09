@@ -2768,6 +2768,10 @@ async fn run_compaction(
 /// makes of a metered bucket. What it reclaims is storage, and storage that
 /// has been wasted for a day is no worse than storage wasted for a minute.
 const BLOB_SWEEP_INTERVAL_SECS: i64 = 24 * 60 * 60;
+/// How soon a copy is swept again after an edit left an earlier version:
+/// the version reaches `versions/` within this, and a copy is listed at most
+/// this often for it (a listing is the costliest request a bucket sees).
+const VERSIONS_SOON_SECS: i64 = 60 * 60;
 
 /// How much new content a pass brings down to send on to other copies.
 const RELAY_PER_PASS: usize = 200;
@@ -2859,11 +2863,12 @@ async fn run_blob_sweep(
         // bookkeeping table once turned this `?` into a sync that failed a
         // day after first open.
         if !matches!(
-            silentsilo_vfs::snapshot::sweep_due(
+            silentsilo_vfs::snapshot::sweep_due_or_edited(
                 &session.conn,
                 target,
                 now,
-                BLOB_SWEEP_INTERVAL_SECS
+                BLOB_SWEEP_INTERVAL_SECS,
+                VERSIONS_SOON_SECS,
             ),
             Ok(true)
         ) {

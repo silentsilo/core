@@ -141,6 +141,10 @@ which no earlier release lists or seeds. No format version changed.
   comes from a PROPFIND.
 - A failed restore of a version left its sealed content to be uploaded.
 - Versions copied through this device were staged in the system temp folder.
+- An earlier version reached `versions/` only at the next daily sweep, up to
+  a day later, and until then a copy added after the old content was written
+  lacked it: a copy is now swept again an hour after an edit
+  (`snapshot::sweep_due_or_edited`).
 
 ### Added (third audit, December 2026)
 

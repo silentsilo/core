@@ -992,3 +992,63 @@ async fn content_uploaded_after_its_record_is_still_passed_on_without_the_daily_
         "content that came after its record waited for the daily sweep"
     );
 }
+
+/// Moves every copy's last sweep this many seconds into the past.
+fn swept_ago(d: &Device, seconds: i64) {
+    d.with(|_, conn| {
+        conn.execute(
+            "UPDATE vault_meta SET value = CAST(value AS INTEGER) - ?1
+              WHERE key LIKE 'blob_sweep_at:%'",
+            [seconds],
+        )
+        .unwrap()
+    });
+}
+
+#[tokio::test]
+async fn an_earlier_version_reaches_versions_within_the_hour_not_the_next_day() {
+    let storage = tempfile::tempdir().unwrap();
+    let a = Device::new(Uuid::new_v4(), None, &[storage.path()]);
+    let docs = a.folder("Docs");
+    let (_, old) = a.import(docs, "report.txt", b"first");
+    a.pass().await;
+    a.import(docs, "report.txt", b"second");
+    quick_pass(&a).await;
+    let kept = |blob: Uuid| {
+        storage
+            .path()
+            .join(format!("versions/{blob}.sslo"))
+            .is_file()
+    };
+    assert!(
+        !kept(old),
+        "the hourly limit: not on the pass right after the sweep"
+    );
+    swept_ago(&a, 61 * 60);
+    quick_pass(&a).await;
+    assert!(kept(old), "an edit waited for the next daily sweep");
+
+    // With no edit since, an hour on lists nothing.
+    swept_ago(&a, 61 * 60);
+    let before = a.with(|_, conn| {
+        conn.query_row(
+            "SELECT value FROM vault_meta WHERE key LIKE 'blob_sweep_at:%'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    });
+    quick_pass(&a).await;
+    let after = a.with(|_, conn| {
+        conn.query_row(
+            "SELECT value FROM vault_meta WHERE key LIKE 'blob_sweep_at:%'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        before, after,
+        "a copy was listed again with nothing new to keep"
+    );
+}
