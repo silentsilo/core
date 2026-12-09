@@ -120,8 +120,15 @@ impl Device {
     }
 }
 
+/// Windows Credential Manager can lose an overwrite made while other
+/// threads write credentials: a retired device secret came back in about
+/// one run in five. Every test here writes the keyring, so the one that
+/// reads it back takes this alone and the others share it.
+static KEYRING: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// Device A: a silo with a folder, a recovery code and a password, no key.
 struct Origin {
+    _shared: Option<tokio::sync::RwLockReadGuard<'static, ()>>,
     _dirs: Vec<tempfile::TempDir>,
     storage: PathBuf,
     code: String,
@@ -136,6 +143,11 @@ impl Drop for Origin {
 }
 
 async fn origin() -> Origin {
+    origin_with(Some(KEYRING.read().await)).await
+}
+
+/// `shared` is `None` for a test that holds [`KEYRING`] alone.
+async fn origin_with(shared: Option<tokio::sync::RwLockReadGuard<'static, ()>>) -> Origin {
     let storage = tempfile::tempdir().unwrap();
     let silo_dir = tempfile::tempdir().unwrap();
     let root = silo_dir.path().join("silo");
@@ -166,6 +178,7 @@ async fn origin() -> Origin {
     );
 
     Origin {
+        _shared: shared,
         storage: storage.path().to_path_buf(),
         code,
         vault_id,
@@ -213,13 +226,14 @@ fn key(wrap_key: [u8; 32], id: &str) -> DeviceKey {
 
 #[tokio::test]
 async fn a_password_only_silo_opens_with_the_password_and_the_secret_opens_nothing() {
-    let origin = origin().await;
+    let _alone = KEYRING.write().await;
+    let origin = origin_with(None).await;
     let root = origin.a.root().to_path_buf();
     origin.a.close();
 
     // Setting the password moved the local envelope under it, so the device
-    // secret opens nothing whether or not the keyring dropped it. A keyring
-    // read can fail under parallel tests; when it works, no secret is left.
+    // secret opens nothing whether or not the keyring dropped it. Where there
+    // is no keyring the read fails; when it works, no secret is left.
     assert!(
         !matches!(silentsilo_vault::load_credentials(origin.vault_id),
             Ok(c) if !c.device_secret.is_empty())

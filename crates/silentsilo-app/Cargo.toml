@@ -27,4 +27,4 @@ rusqlite = { workspace = true }
 serde_json = { workspace = true }
 silentsilo-testkit = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
