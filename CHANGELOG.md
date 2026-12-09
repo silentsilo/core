@@ -9,7 +9,7 @@ This repository has its own version line, separate from the desktop
 application's. A client pins a tag from here; the tag it pins is what its
 release notes should say.
 
-## [Unreleased]
+## [1.14.0] - earlier versions and backup destinations
 
 New objects at the root of a copy, under `versions/` and `destination/`,
 which no earlier release lists or seeds. No format version changed.
@@ -158,6 +158,11 @@ which no earlier release lists or seeds. No format version changed.
   `password_on_old_clients.rs`, and `mixed_fleet_v1_13_0.rs`: 1.13 devices
   beside this build through edits, compaction, a never-delete copy, the
   relay and a recovery code turned off.
+- The rich fixture carries an earlier version under `versions/`, a versions
+  policy, a never-delete destination role and a device mark, and
+  `expected-content.txt` lists them as read back; the committed fixtures
+  read as before. Committed as the `v1.14.0` pair and its compacted twin,
+  the fixtures of this format era.
 
 ## [1.13.0] - post-quantum
 

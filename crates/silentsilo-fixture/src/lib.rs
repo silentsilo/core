@@ -29,7 +29,10 @@
 //!   device secret no longer opens the silo;
 //! - `silo.json`;
 //! - an inbox with its key, one sender (the Android key's device) and one
-//!   photo waiting to be imported.
+//!   photo waiting to be imported;
+//! - from core 1.14, the replaced content of `notițe.md` under `versions/`,
+//!   a versions policy, a never-delete destination role and this device's
+//!   mark under `destination/devices/`, dated [`FIXTURE_NOW`].
 //!
 //! What the content decrypts to is in `expected-content.txt` beside
 //! `expected.txt`, from [`content_from_store`]. Content larger than one
@@ -64,6 +67,10 @@ pub const FIXTURE_CODE: &str = "TEST-TEST-TEST-TEST-TEST-TEST-TEST-TEST";
 /// The unlock password the rich fixtures carry from core 1.12. Strong
 /// enough to pass the floor without the warning, as a real one would.
 pub const FIXTURE_PASSWORD: &str = "fixture-lantern-gravel-oxidize-tuba";
+
+/// The date the rich fixtures write into the 1.14 objects that carry one,
+/// in seconds: 9 December 2026.
+pub const FIXTURE_NOW: i64 = 1_796_774_400;
 
 /// Where the two halves of a fixture live under its directory.
 /// SQLite and SQLCipher set up the way this build does, before an old core
@@ -833,8 +840,12 @@ fn add_attachment_entry(session: &VaultSession) -> Result<(), String> {
 async fn publish_rich(session: &VaultSession, store: &dyn ObjectStore) -> Result<(), String> {
     let root = &session.paths.root;
 
-    // Every blob a row or an entry names goes up. The superseded and the
-    // purged ones go, as a sweep would take them.
+    // Every blob a row or an entry names goes up. The superseded ones go to
+    // `versions/` (from core 1.14) and the purged ones go, as a sweep would
+    // take them.
+    // Content of files still there: a purge takes a file's history with it.
+    let earlier: std::collections::HashSet<Uuid> =
+        version_rows(&session.conn)?.into_keys().collect();
     let mut named: std::collections::HashSet<Uuid> = Vfs::new(session)
         .blob_keys()
         .map_err(|e| e.to_string())?
@@ -857,9 +868,17 @@ async fn publish_rich(session: &VaultSession, store: &dyn ObjectStore) -> Result
                 .await
                 .map_err(|e| e.to_string())?;
         } else {
+            if earlier.contains(&blob_id) {
+                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                store
+                    .put(&silentsilo_sync::versions::version_key(blob_id), bytes)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
             std::fs::remove_file(&path).map_err(|e| e.to_string())?;
         }
     }
+    publish_destination(session, store).await?;
 
     let keys = fixture_keys(session.vault_id, &session.dek)?;
     silentsilo_vault::save_fido_keys(root, &keys, Authority::Machine).map_err(|e| e.to_string())?;
@@ -873,6 +892,28 @@ async fn publish_rich(session: &VaultSession, store: &dyn ObjectStore) -> Result
     silentsilo_vault::write_marker(root, session.vault_id).map_err(|e| e.to_string())?;
 
     send_inbox_item(session, store, &keys.keys[2].credential_id).await
+}
+
+/// What core 1.14 keeps beside the content: a versions policy other than the
+/// default, the copy's role, and this device's mark.
+async fn publish_destination(
+    session: &VaultSession,
+    store: &dyn ObjectStore,
+) -> Result<(), String> {
+    use silentsilo_sync::{destination, versions};
+    let err = |e: silentsilo_sync::SyncError| e.to_string();
+    let policy = versions::VersionsPolicy::new(5, Some(365), FIXTURE_NOW, &session.dek);
+    versions::write_versions_policy(store, &session.kek, &policy)
+        .await
+        .map_err(err)?;
+    let role = destination::DestinationRole::new(true, FIXTURE_NOW, &session.dek);
+    destination::write_role(store, &session.kek, &role)
+        .await
+        .map_err(err)?;
+    let device = silentsilo_vfs::device_id(&session.conn).map_err(|e| e.to_string())?;
+    destination::write_presence(store, &session.kek, &session.dek, device, FIXTURE_NOW)
+        .await
+        .map_err(err)
 }
 
 /// The test authenticator's secret and credential id, as the soft backend
@@ -1039,8 +1080,10 @@ async fn send_inbox_item(
 }
 
 /// What the content in a fixture's storage decrypts to, as sorted lines:
-/// a BLAKE3 per file, password entry, attachment and inbox item, and per
-/// key envelope whether its fixture wrap key opens the vault key.
+/// a BLAKE3 per file, password entry, attachment, inbox item and earlier
+/// version, per key envelope whether its fixture wrap key opens the vault
+/// key, and the 1.14 policy, role and device marks as read. A fixture
+/// without those objects gets no line for them.
 ///
 /// From storage and the recovery code alone, like [`digest_from_store`].
 /// Only the rich fixtures have content to read; on the others this fails
@@ -1143,8 +1186,102 @@ pub async fn content_from_store(root: &Path, code: &str) -> Result<Vec<String>, 
         ));
     }
 
+    lines.extend(destination_lines(session, store, &staging).await?);
     lines.sort();
     Ok(lines)
+}
+
+/// The `content` lines for what core 1.14 added to storage.
+async fn destination_lines(
+    session: &VaultSession,
+    store: &dyn ObjectStore,
+    staging: &tempfile::TempDir,
+) -> Result<Vec<String>, String> {
+    use silentsilo_sync::{destination, versions};
+    let err = |e: silentsilo_sync::SyncError| e.to_string();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let mut lines = Vec::new();
+
+    let known = version_rows(&session.conn)?;
+    for entry in store
+        .list(versions::VERSIONS_PREFIX)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        let Some(blob_id) = versions::version_id_from_key(&entry.key) else {
+            continue;
+        };
+        let (path, blob_key, hash) = known
+            .get(&blob_id)
+            .ok_or_else(|| format!("{}: no record names it", entry.key))?;
+        let plain = open_content(store, staging, &entry.key, blob_id, blob_key, hash, session)
+            .await
+            .map_err(|e| format!("version {path}: {e}"))?;
+        lines.push(format!(
+            "content version {path} {blob_id} {}",
+            described(&plain)
+        ));
+    }
+
+    match versions::read_versions_policy(store, &session.kek, &session.dek, now)
+        .await
+        .map_err(err)?
+    {
+        versions::CopyPolicy::None => {}
+        versions::CopyPolicy::Holds(p) => lines.push(format!(
+            "content versions-policy keep={} max_age_days={:?} changed_at={}",
+            p.keep, p.max_age_days, p.changed_at
+        )),
+        versions::CopyPolicy::Later => lines.push("content versions-policy later".into()),
+    }
+    match destination::read_role(store, &session.kek, &session.dek, now)
+        .await
+        .map_err(err)?
+    {
+        destination::CopyRole::None => {}
+        destination::CopyRole::Holds(r) => lines.push(format!(
+            "content destination-role never_delete={} set_at={}",
+            r.never_delete, r.set_at
+        )),
+        other => lines.push(format!("content destination-role {other:?}")),
+    }
+    for (device, at) in destination::read_presence(store, &session.kek, &session.dek, now)
+        .await
+        .map_err(err)?
+    {
+        lines.push(format!("content device-mark {device} written_at={at}"));
+    }
+    Ok(lines)
+}
+
+/// Path, wrapped key and content hash per blob `content_versions` names.
+fn version_rows(
+    conn: &rusqlite::Connection,
+) -> Result<std::collections::HashMap<Uuid, (String, String, String)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT cv.blob_id, fo.path || '::' || f.name, cv.blob_key, cv.content_hash
+               FROM content_versions cv
+               JOIN files f ON f.id = cv.file_id
+               JOIN folders fo ON fo.id = f.folder_id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (row.get(1)?, row.get(2)?, row.get(3)?),
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut found = std::collections::HashMap::new();
+    for row in rows {
+        let (id, rest) = row.map_err(|e| e.to_string())?;
+        found.insert(Uuid::parse_str(&id).map_err(|e| e.to_string())?, rest);
+    }
+    Ok(found)
 }
 
 /// Path, blob id, wrapped key, content hash and trashed, per file row.

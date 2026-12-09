@@ -1166,6 +1166,17 @@ make of the X-Wing log is `audit_hybrid_on_old_clients.rs`.
 Their `expected.txt` reads like `v1.12.0`'s apart from the log's two later
 events and second key.
 
+`v1.14.0` and its twin are the first with earlier versions and destination
+objects: the same corpus, plus the replaced content of `notițe.md` under
+`versions/`, `versions/policy.sealed` (keep 5, 365 days),
+`destination/role.sealed` (never-delete) and the writing device's mark
+under `destination/devices/`, the last three dated 9 December 2026
+(`FIXTURE_NOW`). `expected-content.txt` adds a `content version` line with
+the version's BLAKE3, opened with the key from `content_versions` (in the
+compacted twin, from the snapshot), and one line each for the policy, the
+role and the mark as this build reads them. Their `expected.txt` reads
+like `v1.13.0`'s.
+
 `fixtures/SHA256SUMS` pins every byte of every fixture
 (`tests/fixture_sums.rs`, or `sha256sum -c` in that folder). A new fixture
 directory appends its lines, printed by `cargo run -p silentsilo-fixture --
