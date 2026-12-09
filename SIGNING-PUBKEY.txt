@@ -1,10 +1,14 @@
-The minisign public key the SilentSilo updater checks a release against, and
-the key the extraction tool is signed with. The tool is built from this
-repository and published on silentsilo/desktop's release page.
+The minisign public key the SilentSilo updater of desktop 1.0.0 to 1.5.2
+checks a release against. Releases up to 1.8.0 have a `.sig` made with it
+beside each file, the extraction tool included.
 
-Each file on the release page has a `.sig` beside it: the minisign
-signature, base64 encoded once more, as the updater reads it. Decode it,
-then verify with minisign:
+From 1.9.0 the releases carry no `.sig` files. Check them with SHA256SUMS
+and the checksums key instead, as silentsilo/desktop's SECURITY.md says
+under "Verifying a download". Releases from 1.6.0 carry SHA256SUMS too.
+
+For a release up to 1.8.0: the `.sig` is the minisign signature, base64
+encoded once more, as the updater reads it. Decode it, then verify with
+minisign:
 
     base64 -d silentsilo-extract-linux-x86_64.sig > silentsilo-extract-linux-x86_64.minisig
     minisign -Vm silentsilo-extract-linux-x86_64 -x silentsilo-extract-linux-x86_64.minisig -P <the key line below>
