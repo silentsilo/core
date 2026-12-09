@@ -34,7 +34,7 @@ fn locked() -> String {
 }
 
 /// A file's versions, the current one first, whether or not storage still
-/// holds the earlier ones: [`version_available`] answers that.
+/// holds the earlier ones: [`available_versions`] answers that.
 pub fn list_versions(
     state: &AppState,
     silo: &SiloEntry,
@@ -313,15 +313,52 @@ fn open_stores(host: &dyn Host, silo: &SiloEntry) -> Vec<Box<dyn ObjectStore>> {
         .collect()
 }
 
+/// How many earlier versions a list looks for: the most a silo keeps. An
+/// older one can only be in `blobs/` until the sweep's grace ends.
+pub const VERSIONS_LOOKED_UP: usize = VERSIONS_KEPT_CHOICES[VERSIONS_KEPT_CHOICES.len() - 1];
+
 /// Whether a version's bytes are on this device or on a copy it can reach.
 pub async fn version_available(host: &dyn Host, silo: &SiloEntry, blob_id: Uuid) -> bool {
-    if silentsilo_vault::VaultPaths::new(silo.path.clone())
-        .blob_path(blob_id)
-        .is_file()
-    {
-        return true;
+    let paths = silentsilo_vault::VaultPaths::new(silo.path.clone());
+    paths.blob_path(blob_id).is_file() || on_a_copy(&open_stores(host, silo), blob_id).await
+}
+
+/// Which of `versions` (as [`list_versions`] gives them) can be opened: the
+/// current one, and the newest [`VERSIONS_LOOKED_UP`] earlier ones found on
+/// this device or on a copy. Opens each copy once, and only if needed.
+pub async fn available_versions(
+    host: &dyn Host,
+    silo: &SiloEntry,
+    versions: &[FileVersion],
+) -> std::collections::HashSet<Uuid> {
+    let paths = silentsilo_vault::VaultPaths::new(silo.path.clone());
+    let mut stores = None;
+    let mut out = std::collections::HashSet::new();
+    let mut earlier = 0;
+    for version in versions {
+        if version.current {
+            out.insert(version.blob_id);
+            continue;
+        }
+        if earlier == VERSIONS_LOOKED_UP {
+            continue;
+        }
+        earlier += 1;
+        if paths.blob_path(version.blob_id).is_file()
+            || on_a_copy(
+                stores.get_or_insert_with(|| open_stores(host, silo)),
+                version.blob_id,
+            )
+            .await
+        {
+            out.insert(version.blob_id);
+        }
     }
-    for store in open_stores(host, silo) {
+    out
+}
+
+async fn on_a_copy(stores: &[Box<dyn ObjectStore>], blob_id: Uuid) -> bool {
+    for store in stores {
         for key in [
             silentsilo_sync::versions::version_key(blob_id),
             format!("blobs/{blob_id}.sslo"),

@@ -731,8 +731,12 @@ which survives compaction for edited files.
   first device of this release whose sweep sees its record.
 - The copy comes from this device's cache when it holds the blob, else from
   `blobs/` on that copy (`ObjectStore::copy`: in place on S3, WebDAV and a
-  folder, through this device elsewhere). Content gone from both before any
-  device of this release saw the edit is reported unavailable, not invented.
+  folder, through this device elsewhere), else from another copy's
+  `versions/` or `blobs/`, through this device (`keep_versions_from`). The
+  last one is how a copy added after the device let go of its earlier
+  contents gets them; a fetched object whose header names another blob is
+  not written. Content gone from all of them is reported unavailable, not
+  invented.
   Copies go newest first, at most 200 a sweep: an upgraded silo has many
   versions an older release already swept, wanted and in no copy, and tried
   first they would take every sweep's share for good.
@@ -907,7 +911,7 @@ sealed object, or a new reader of an old kind, comes with that test.
 | `inbox/senders/*.sealed` | `load_senders` | `sender_id == name`, version 1 | `inbox.rs` `a_sender_moved_under_another_name_sends_nothing` |
 | `recovery.env`, `keys/recovery.json` | `unwrap_with_code`, `is_authentic` | the wrapped DEK opens only under the code's key; the tag covers it | vault `recovery.rs` `a_security_keys_wrapping_moved_into_the_envelope_opens_nothing` |
 | `versions/policy.sealed` | `read_versions_policy`, `settle_policy` | one per silo; `kind` must be `versions-policy` with unknown fields refused, so other KEK-sealed kinds do not parse; `auth` under the DEK covers every field; one that does not check is no policy (the defaults); a later `version` deletes nothing, only with `later_auth` under the DEK; one that cannot be read deletes nothing on that sweep | sync `versions.rs` `another_object_sealed_under_the_kek_moved_there_is_not_a_policy`, `a_policy_that_does_not_check_is_no_policy`, `the_tag_covers_the_count`, `a_policy_from_a_later_release_is_reported_as_such`; app `versions.rs` `a_policy_from_a_later_release_stops_deletions_and_stays` |
-| `versions/*.sslo` | `fetch_version_to_file`, `keep_versions` (cached copy), seed | the blob header must name the id in the key; the version's key from `content_versions` authenticates the content | sync `versions.rs` `another_blob_under_a_versions_name_is_refused`, `a_cached_file_that_is_not_that_blob_is_not_sent` |
+| `versions/*.sslo` | `fetch_version_to_file`, `keep_versions` (cached copy), `keep_versions_from` (another copy), seed | the blob header must name the id in the key; the version's key from `content_versions` authenticates the content | sync `versions.rs` `another_blob_under_a_versions_name_is_refused`, `a_cached_file_that_is_not_that_blob_is_not_sent`, `a_version_missing_here_is_filled_from_another_copy_only_if_it_is_that_blob` |
 | `audit/policy.sealed` | `read_audit_policy`, `settle_audit_policy` | one per silo; other KEK-sealed kinds do not parse and are an error; `auth` under the DEK covers every field | audit `keyring.rs` `a_sealed_object_of_another_kind_is_not_a_policy`, `a_policy_s_tag_checks_under_its_dek_only_and_covers_every_field` |
 | `audit/keys/*.json` (wrapped private key inside) | `read_audit_key`, `AuditKey::unwrap_with`, `read_silo_keys` | `key_id == name`; the private key must give the entry's public key | sync `audit_log.rs` `a_log_key_moved_under_another_keys_name_is_refused`, audit `keyring.rs` `a_private_key_moved_under_another_log_keys_entry_is_refused` |
 | `audit/<device>/<seq>.seg` (HPKE, not `sealed.rs`) | app `audit_read`, `expire_audit_segments`, extract, fixture | header `device` and `seq` == name; records bind the device in their AAD; from version 2 the tag covers the header and records | app `audit.rs` `a_segment_moved_under_another_name_is_not_taken_for_it`, audit `segment.rs` `a_changed_byte_or_a_moved_segment_does_not_check` |

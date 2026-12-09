@@ -21,11 +21,14 @@ release lists. No format version changed.
   delete them from `blobs/`, and deletes one no longer wanted after the same
   30-day grace (`silentsilo_sync::versions::keep_versions`,
   `silentsilo_vfs::versions::versions_to_keep`). An edit made on an older
-  release is kept too, once a device of this one sees it.
-- `silentsilo_app::versions`: `list_versions`, `version_available`,
-  `save_version_to` (decrypts one version to a file) and `restore_version`
-  (seals it again as new content over the current one, through
-  `Vfs::replace_content`).
+  release is kept too, once a device of this one sees it. A copy that
+  lacks a version, in the cache and in its own `blobs/`, gets it from
+  another copy (`keep_versions_from`), so storage added later holds them too.
+- `silentsilo_app::versions`: `list_versions`, `available_versions` (the
+  current one and the newest 50 earlier ones that can be opened, each copy
+  opened once), `version_available`, `save_version_to` (decrypts one
+  version to a file) and `restore_version` (seals it again as new content
+  over the current one, through `Vfs::replace_content`).
 - A count per silo (3, 5, 10, 20 or 50, 10 by default) and an optional age
   limit, in `versions/policy.sealed`, sealed under the content KEK and tagged
   under the vault DEK; the newest wins across copies, and none means the

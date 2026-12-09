@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use silentsilo_app::files::{import_file, read_file};
 use silentsilo_app::versions::{
-    bytes_held, list_versions, policy_keep, policy_max_age_days, restore_version, save_version_to,
-    set_policy_keep, set_policy_max_age_days, version_available,
+    VERSIONS_LOOKED_UP, available_versions, bytes_held, list_versions, policy_keep,
+    policy_max_age_days, restore_version, save_version_to, set_policy_keep,
+    set_policy_max_age_days, version_available,
 };
 use silentsilo_app::{AppEvent, AppState, Host, SyncReport, run_sync_pass};
 use silentsilo_store::StoreConfig;
@@ -211,6 +212,8 @@ async fn earlier_versions_outlive_the_sweep_and_open_again() {
         assert!(version_available(&a.host, &a.silo, *blob).await);
     }
     assert!(!version_available(&a.host, &a.silo, Uuid::new_v4()).await);
+    let available = available_versions(&a.host, &a.silo, &versions).await;
+    assert_eq!(available, blobs.iter().copied().collect());
 
     assert_eq!(a.saved(file, blobs[0]).await, b"one");
     assert_eq!(a.saved(file, blobs[1]).await, b"two");
@@ -773,4 +776,61 @@ async fn audit_after_a_hold_the_grace_starts_over() {
             "kept past a grace with no hold"
         );
     }
+}
+
+#[tokio::test]
+async fn a_list_looks_up_only_as_many_earlier_versions_as_a_silo_keeps() {
+    let storage = tempfile::tempdir().unwrap();
+    let a = Device::new(Uuid::new_v4(), None, storage.path());
+    let extra = 3;
+    let (mut file, mut blobs) = (Uuid::nil(), Vec::new());
+    for i in 0..=VERSIONS_LOOKED_UP + extra {
+        let (id, blob) = a.import("log.txt", format!("v{i}").as_bytes());
+        file = id;
+        blobs.push(blob);
+    }
+    a.pass().await;
+    for blob in &blobs {
+        a.drop_from_cache(*blob);
+    }
+    let versions = list_versions(&a.state, &a.silo, file).unwrap();
+    assert_eq!(versions.len(), blobs.len());
+
+    let available = available_versions(&a.host, &a.silo, &versions).await;
+    // The current one and the newest earlier ones, not the oldest, though
+    // those are still in `blobs/` within the sweep's grace.
+    assert_eq!(available.len(), 1 + VERSIONS_LOOKED_UP);
+    assert!(available.contains(blobs.last().unwrap()));
+    for old in &blobs[..extra] {
+        assert!(!available.contains(old));
+        assert!(version_available(&a.host, &a.silo, *old).await);
+    }
+}
+
+#[tokio::test]
+async fn a_copy_added_after_the_cache_let_go_gets_the_versions_from_another() {
+    let first = tempfile::tempdir().unwrap();
+    let (mut a, _file, blobs) = edited_three_times(first.path()).await;
+    for old in &blobs[..2] {
+        assert!(in_versions(first.path(), *old));
+        a.drop_from_cache(*old);
+    }
+
+    let second = tempfile::tempdir().unwrap();
+    a.host.0.push(BackupTarget {
+        config: StoreConfig::Folder {
+            path: second.path().to_path_buf(),
+        },
+        label: String::new(),
+        role: TargetRole::Working,
+    });
+    a.pass().await;
+    a.pass().await;
+    for old in &blobs[..2] {
+        assert!(
+            in_versions(second.path(), *old),
+            "not filled from the first copy"
+        );
+    }
+    assert!(!in_versions(second.path(), blobs[2]), "the current content");
 }

@@ -2664,7 +2664,21 @@ async fn run_blob_sweep(
 
     // Earlier versions first: one is copied from `blobs/` before the sweep
     // below may delete it there.
-    let pending = keep_earlier_versions(state, host, silo, (target, store), &referenced, now).await;
+    let others: Vec<&dyn ObjectStore> = reachable
+        .iter()
+        .filter(|(id, _)| *id != target)
+        .map(|(_, store)| *store)
+        .collect();
+    let pending = keep_earlier_versions(
+        state,
+        host,
+        silo,
+        (target, store),
+        &others,
+        &referenced,
+        now,
+    )
+    .await;
 
     // Only a candidate past its grace may go on this sweep, and never a
     // version this copy should keep and does not hold yet under `versions/`
@@ -2732,6 +2746,7 @@ async fn keep_earlier_versions(
     host: &dyn Host,
     silo: &SiloEntry,
     target: (Uuid, &dyn ObjectStore),
+    others: &[&dyn ObjectStore],
     referenced: &std::collections::HashSet<Uuid>,
     now: i64,
 ) -> Option<std::collections::HashSet<Uuid>> {
@@ -2768,14 +2783,17 @@ async fn keep_earlier_versions(
         .map(|(id, _)| *id)
         .collect();
 
-    let outcome =
-        match sync::versions::keep_versions(store, &silo.path, &wanted, referenced, &due).await {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                host.warn("versions", &format!("earlier versions not kept: {e}"));
-                return Some(wanted.into_iter().collect());
-            }
-        };
+    let outcome = match sync::versions::keep_versions_from(
+        store, others, &silo.path, &wanted, referenced, &due,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            host.warn("versions", &format!("earlier versions not kept: {e}"));
+            return Some(wanted.into_iter().collect());
+        }
+    };
     for (id, e) in &outcome.failed {
         host.warn("versions", &format!("version {id}: {e}"));
     }

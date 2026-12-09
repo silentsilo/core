@@ -8,7 +8,8 @@ use silentsilo_crypto::{ContentKek, MasterDek};
 use silentsilo_store::FolderStore;
 use silentsilo_sync::versions::{
     CopyPolicy, POLICY_KEY, VERSIONS_PER_SWEEP, VersionsPolicy, fetch_version_to_file,
-    keep_versions, newest_policy, read_versions_policy, version_key, write_versions_policy,
+    keep_versions, keep_versions_from, newest_policy, read_versions_policy, version_key,
+    write_versions_policy,
 };
 use uuid::Uuid;
 
@@ -574,4 +575,42 @@ async fn audit_a_policy_object_too_large_for_one_is_none() {
         .await
         .unwrap();
     assert_eq!(held, CopyPolicy::None);
+}
+
+#[tokio::test]
+async fn a_version_missing_here_is_filled_from_another_copy_only_if_it_is_that_blob() {
+    let source = Silo::new();
+    let (good, bytes) = source.stored_blob(b"kept");
+    let (forged, _) = source.stored_blob(b"other");
+    // Under the wrong name: its header names another blob.
+    std::fs::rename(
+        source.storage.join(format!("blobs/{forged}.sslo")),
+        source
+            .storage
+            .join(format!("blobs/{}.sslo", Uuid::from_u128(7))),
+    )
+    .unwrap();
+    std::fs::copy(
+        source.storage.join(format!("blobs/{good}.sslo")),
+        source.storage.join(format!("blobs/{forged}.sslo")),
+    )
+    .unwrap();
+
+    let here = Silo::new();
+    let (from, to) = (source.store(), here.store());
+    let outcome = keep_versions_from(
+        &to,
+        &[&from],
+        &here.local,
+        &[good, forged],
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.copied, vec![good]);
+    assert_eq!(here.version(good).unwrap(), bytes);
+    assert!(here.version(forged).is_none());
+    assert_eq!(outcome.unavailable, vec![forged]);
+    assert!(here.blob(good).is_none(), "blobs/ is left alone");
 }

@@ -74,6 +74,42 @@ impl KeepOutcome {
     }
 }
 
+/// Fetches version `id` from the first of `others` holding it, under
+/// `versions/` or `blobs/`, and writes it to `store`. `None` when none has
+/// it whole; a fetched object that is not this blob is never written.
+async fn copy_from_others(
+    store: &dyn ObjectStore,
+    others: &[&dyn ObjectStore],
+    id: Uuid,
+) -> Option<Result<i64, silentsilo_store::StoreError>> {
+    if others.is_empty() {
+        return None;
+    }
+    let staging = tempfile::Builder::new()
+        .prefix("silentsilo-version")
+        .tempdir()
+        .ok()?;
+    let staged = staging.path().join("object");
+    for other in others {
+        for key in [version_key(id), blob_key(id)] {
+            if other.get_to_file(&key, &staged).await.is_err() {
+                continue;
+            }
+            if check_blob_header(&staged, id).is_err() {
+                continue;
+            }
+            let size = std::fs::metadata(&staged).map_or(0, |m| m.len() as i64);
+            return Some(
+                store
+                    .put_from_file(&version_key(id), &staged)
+                    .await
+                    .map(|()| size),
+            );
+        }
+    }
+    None
+}
+
 /// Brings one copy's `versions/` in line with `wanted`: copies what is
 /// missing, from this device's cache when it has the blob and otherwise
 /// within the copy, from `blobs/`; deletes what is not wanted and is in
@@ -86,6 +122,20 @@ impl KeepOutcome {
 /// tried first it would take every sweep's share for good.
 pub async fn keep_versions(
     store: &dyn ObjectStore,
+    vault_root: &Path,
+    wanted: &[Uuid],
+    protected: &HashSet<Uuid>,
+    due: &HashSet<Uuid>,
+) -> Result<KeepOutcome, SyncError> {
+    keep_versions_from(store, &[], vault_root, wanted, protected, due).await
+}
+
+/// [`keep_versions`], and a version neither in the cache nor in this copy's
+/// `blobs/` is fetched from the first of `others` that holds it: a copy
+/// added after the device let go of its earlier contents gets them too.
+pub async fn keep_versions_from(
+    store: &dyn ObjectStore,
+    others: &[&dyn ObjectStore],
     vault_root: &Path,
     wanted: &[Uuid],
     protected: &HashSet<Uuid>,
@@ -120,10 +170,13 @@ pub async fn keep_versions(
                     .copy(&blob_key(id), &version_key(id))
                     .await
                     .map(|()| size),
-                Ok(None) => {
-                    outcome.unavailable.push(id);
-                    continue;
-                }
+                Ok(None) => match copy_from_others(store, others, id).await {
+                    Some(result) => result,
+                    None => {
+                        outcome.unavailable.push(id);
+                        continue;
+                    }
+                },
                 Err(e) => Err(e),
             }
         };
