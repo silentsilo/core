@@ -465,16 +465,71 @@ fn seal_and_replace(
     silentsilo_vault::record_blob_present(&silo.path, blob_id, sealed.size_bytes as i64, false)
         .map_err(|e| e.to_string())?;
 
-    let sessions = state.sessions.lock().map_err(|e| e.to_string())?;
-    let session = sessions.get(&silo.id).ok_or_else(locked)?;
-    Vfs::new(session)
-        .replace_content(
-            file_id,
-            blob_id,
-            sealed.plain_bytes as i64,
-            &hex::encode(sealed.header.content_hash),
-            mime_type,
-            &blob_key,
-        )
-        .map_err(|e| e.to_string())
+    let replaced = {
+        let sessions = state.sessions.lock().map_err(|e| e.to_string())?;
+        sessions
+            .get(&silo.id)
+            .ok_or_else(locked)
+            .and_then(|session| {
+                Vfs::new(session)
+                    .replace_content(
+                        file_id,
+                        blob_id,
+                        sealed.plain_bytes as i64,
+                        &hex::encode(sealed.header.content_hash),
+                        mime_type,
+                        &blob_key,
+                    )
+                    .map_err(|e| e.to_string())
+            })
+    };
+    // Content no record names would go to every copy and wait out a grace
+    // there as an orphan.
+    if replaced.is_err() {
+        let _ = silentsilo_vault::remove_blob_from_cache(&silo.path, blob_id);
+    }
+    replaced
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoHost;
+    impl Host for NoHost {
+        fn emit(&self, _event: crate::AppEvent) {}
+        fn warn(&self, _area: &str, _detail: &str) {}
+        fn targets(&self, _silo_id: Uuid) -> Vec<silentsilo_vault::BackupTarget> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn a_restore_that_cannot_be_recorded_leaves_no_content_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("silo");
+        let session =
+            silentsilo_vault::VaultSession::provision(root.clone(), Uuid::new_v4(), "s").unwrap();
+        Vfs::new(&session).ensure_initialized().unwrap();
+        let silo = SiloEntry {
+            id: Uuid::new_v4(),
+            name: "Restore".into(),
+            path: root.clone(),
+            last_opened: 0,
+            auto_lock_minutes: None,
+        };
+        let state = AppState::default();
+        state.open_session(&NoHost, silo.id, session).unwrap();
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, b"old content").unwrap();
+
+        // A file that went (purged by another device) while this was sealed.
+        let gone = Uuid::new_v4();
+        assert!(seal_and_replace(&state, &silo, gone, &plain, None).is_err());
+        let left = std::fs::read_dir(root.join("blobs"))
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(left, 0, "sealed content no record names stayed");
+        assert!(silentsilo_vault::list_undelivered_blob_ids(&root, Uuid::new_v4()).is_empty());
+    }
 }

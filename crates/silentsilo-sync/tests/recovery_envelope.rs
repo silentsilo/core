@@ -459,7 +459,7 @@ async fn a_code_turned_off_reaches_a_device_on_another_copy_through_the_bridge()
     save_recovery_envelope(&bridge.root, &code).unwrap();
     push_recovery_envelope(&bridge.store, &code).await.unwrap();
     push_recovery_envelope(&e, &code).await.unwrap();
-    silentsilo_sync::mark_recovery_disabled(&bridge.store, &bridge.kek, now())
+    silentsilo_sync::mark_recovery_disabled_by(&bridge.store, &bridge.kek, &bridge.dek, now())
         .await
         .unwrap();
 
@@ -491,7 +491,7 @@ async fn a_code_made_after_the_marker_survives_the_marker_passed_on() {
     let silo = Silo::new();
     let e_dir = tempfile::tempdir().unwrap();
     let e = FolderStore::new(e_dir.path().to_path_buf());
-    silentsilo_sync::mark_recovery_disabled(&silo.store, &silo.kek, now() - 600)
+    silentsilo_sync::mark_recovery_disabled_by(&silo.store, &silo.kek, &silo.dek, now() - 600)
         .await
         .unwrap();
     let new_code = silo.envelope(now());
@@ -516,7 +516,7 @@ async fn a_never_delete_copy_keeps_the_envelope_of_a_code_turned_off_and_it_read
     let old = silo.envelope(now() - 3600);
     push_recovery_envelope(&archive, &old).await.unwrap();
     // Turned off on the working copy; the archive keeps the envelope.
-    silentsilo_sync::mark_recovery_disabled(&silo.store, &silo.kek, now())
+    silentsilo_sync::mark_recovery_disabled_by(&silo.store, &silo.kek, &silo.dek, now())
         .await
         .unwrap();
 
@@ -524,7 +524,13 @@ async fn a_never_delete_copy_keeps_the_envelope_of_a_code_turned_off_and_it_read
     let found = silentsilo_sync::stored_recovery_envelopes(&stores).await;
     assert_eq!(found.len(), 1);
     assert!(
-        silentsilo_sync::recovery_turned_off_since(&stores, &silo.kek, found[0].created_at).await
+        silentsilo_sync::recovery_turned_off_since(
+            &stores,
+            &silo.kek,
+            &silo.dek,
+            found[0].created_at
+        )
+        .await
     );
 
     // A code made after that is not off.
@@ -533,6 +539,86 @@ async fn a_never_delete_copy_keeps_the_envelope_of_a_code_turned_off_and_it_read
     let found = silentsilo_sync::stored_recovery_envelopes(&stores).await;
     assert_eq!(found[0].salt, new.salt, "newest first");
     assert!(
-        !silentsilo_sync::recovery_turned_off_since(&stores, &silo.kek, found[0].created_at).await
+        !silentsilo_sync::recovery_turned_off_since(
+            &stores,
+            &silo.kek,
+            &silo.dek,
+            found[0].created_at
+        )
+        .await
+    );
+}
+
+#[tokio::test]
+async fn a_marker_without_proof_is_not_passed_on() {
+    // What anyone who once held the content key can write: it never rotates.
+    let silo = Silo::new();
+    let e_dir = tempfile::tempdir().unwrap();
+    let e = FolderStore::new(e_dir.path().to_path_buf());
+    silentsilo_sync::mark_recovery_disabled(&silo.store, &silo.kek, now())
+        .await
+        .unwrap();
+    let both: [(&dyn ObjectStore, bool); 2] = [(&silo.store, true), (&e, true)];
+    settle_recovery_envelope(&both, &silo.kek, &silo.dek, &silo.root, true).await;
+    assert!(
+        silentsilo_sync::revoked_at(&e, &silo.kek, silentsilo_sync::RECOVERY_MARKER_ID)
+            .await
+            .unwrap()
+            .is_none(),
+        "an unproven marker reached the other copy"
+    );
+}
+
+#[tokio::test]
+async fn a_code_turned_off_stays_off_on_a_device_whose_clock_is_behind() {
+    let silo = Silo::new();
+    let made = now();
+    // Two days past this clock: the device that turned it off is ahead.
+    silentsilo_sync::mark_recovery_disabled_by(
+        &silo.store,
+        &silo.kek,
+        &silo.dek,
+        made + 2 * 86_400,
+    )
+    .await
+    .unwrap();
+    let stores: [&dyn ObjectStore; 1] = [&silo.store];
+    assert!(silentsilo_sync::recovery_turned_off_since(&stores, &silo.kek, &silo.dek, made).await);
+    // Not proven and that far ahead: not followed, as in a pass.
+    let other = Silo::new();
+    silentsilo_sync::mark_recovery_disabled(&other.store, &other.kek, made + 2 * 86_400)
+        .await
+        .unwrap();
+    let stores: [&dyn ObjectStore; 1] = [&other.store];
+    assert!(
+        !silentsilo_sync::recovery_turned_off_since(&stores, &other.kek, &other.dek, made).await
+    );
+}
+
+#[tokio::test]
+async fn a_code_turned_off_without_a_proof_is_revoked_only_where_the_marker_is() {
+    let silo = Silo::new();
+    let e_dir = tempfile::tempdir().unwrap();
+    let e = FolderStore::new(e_dir.path().to_path_buf());
+    let old = silo.envelope(now() - 3600);
+    push_recovery_envelope(&silo.store, &old).await.unwrap();
+    push_recovery_envelope(&e, &old).await.unwrap();
+    silentsilo_sync::mark_recovery_disabled(&silo.store, &silo.kek, now())
+        .await
+        .unwrap();
+    let both: [(&dyn ObjectStore, bool); 2] = [(&silo.store, true), (&e, true)];
+    settle_recovery_envelope(&both, &silo.kek, &silo.dek, &silo.root, true).await;
+    assert!(
+        silentsilo_sync::fetch_recovery_envelope(&silo.store)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        silentsilo_sync::fetch_recovery_envelope(&e)
+            .await
+            .unwrap()
+            .is_some(),
+        "a marker no device proved revoked the code on a copy that never had it"
     );
 }

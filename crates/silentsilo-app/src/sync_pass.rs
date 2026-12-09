@@ -853,14 +853,33 @@ pub async fn run_sync_pass(
     host: &dyn Host,
     silo: &SiloEntry,
 ) -> Result<SyncReport, String> {
-    // Never-delete where this device or the copy itself says so.
-    let configured = crate::destination::targets_with_roles(state, host, silo.id);
+    // This device's own roles: the key vote below decides on them, as every
+    // device does. The role a copy holds for every device is applied after
+    // it (`settle_role`) and only decides what may be deleted.
+    let configured = host.targets(silo.id);
     if configured.is_empty() {
-        prune_local_versions(state, silo, unix_now());
+        // Only once storage has been gone a while: a list that reads empty
+        // for a moment is not a silo without storage.
+        if !silentsilo_vault::has_storage(&silo.path, false, unix_now()) {
+            prune_local_versions(state, silo, unix_now());
+        }
         return Ok(SyncReport {
             silo_id: silo.id.to_string(),
             ..SyncReport::default()
         });
+    }
+
+    let _ = silentsilo_vault::note_storage_seen(&silo.path, unix_now());
+    // The grace of earlier versions kept only here starts again: it counts
+    // time without storage, not moments the list could not be read.
+    if let Ok(mut sessions) = state.sessions.lock()
+        && let Some(session) = sessions.get_mut(&silo.id)
+    {
+        let _ = silentsilo_vfs::snapshot::set_version_gc_first_seen(
+            &mut session.conn,
+            LOCAL_VERSIONS,
+            &std::collections::HashMap::new(),
+        );
     }
 
     // Two passes over one silo would each read the same pending queue and
@@ -1129,14 +1148,7 @@ async fn pass(
     // always look rotated: counting them sent that device to rejoin in a
     // loop, and letting them decide while the working copy was unplugged
     // did the same.
-    let has_working = configured.iter().any(|t| {
-        let id = t.config.target_id();
-        targets
-            .iter()
-            .find(|open| open.id == id)
-            .map_or(t.role, |open| open.role)
-            .allows_delete()
-    });
+    let has_working = configured.iter().any(|t| t.role.allows_delete());
     let mut working = Vec::new();
     let mut archive_states = Vec::new();
     // Copies left out of this pass, and what each one's status says.
@@ -1146,12 +1158,18 @@ async fn pass(
     // Copies whose key state was read this pass, so their retirement can be
     // written down either way.
     let mut evaluated = std::collections::HashSet::new();
+    // Copies whose content key opens under this device's: the only ones a
+    // role or a mark may be written to this pass.
+    let mut current_key = std::collections::HashSet::new();
     for target in &targets {
         // Unreachable: it has no say, and the push below fails on it.
         let Ok(state) = sync::kek_envelope_state(&*target.store, &dek).await else {
             continue;
         };
         evaluated.insert(target.id);
+        if matches!(state, sync::KekState::Current | sync::KekState::Absent) {
+            current_key.insert(target.id);
+        }
         // Decided like a rotation; only the wording differs.
         let state = if state == sync::KekState::RotatedUnproven {
             unproven = true;
@@ -1312,10 +1330,19 @@ async fn pass(
         .filter(|id| !retired_ids.contains(id))
         .collect();
 
+    // This device's own setting, which still decides where a dead recovery
+    // or password envelope goes: the shared role keeps content, and must not
+    // keep a code turned off usable for releases that do not read markers.
+    let cleans_credentials: std::collections::HashSet<Uuid> = targets
+        .iter()
+        .filter(|t| t.role.allows_delete())
+        .map(|t| t.id)
+        .collect();
     // Each copy's role as it says now, before anything could delete there,
     // and once a day this device's mark on it. Only here: a device whose
     // key moved on has gone to rejoin above, and writes nothing.
     for target in &mut targets {
+        let writable = current_key.contains(&target.id);
         target.role = crate::destination::settle_role(
             state,
             host,
@@ -1325,7 +1352,7 @@ async fn pass(
             &*target.store,
             target.role,
             (&kek, &dek),
-            true,
+            writable,
             now,
         )
         .await;
@@ -1335,7 +1362,7 @@ async fn pass(
             target.id,
             &*target.store,
             (&kek, &dek),
-            true,
+            writable,
             now,
         )
         .await;
@@ -1432,7 +1459,7 @@ async fn pass(
     // Turned off elsewhere stays off; made elsewhere since is kept.
     let recovery_targets: Vec<(&dyn ObjectStore, bool)> = targets
         .iter()
-        .map(|t| (&*t.store, t.role.allows_delete()))
+        .map(|t| (&*t.store, cleans_credentials.contains(&t.id)))
         .collect();
     // Kept in the silo's database, which nothing outside it can write: once
     // set, an untagged envelope in the silo folder is refused.
@@ -1962,24 +1989,63 @@ async fn pass(
     // Content another device wrote, missing from one of this device's copies
     // and on another, comes down here so the push below sends it on. Without
     // it a phone on one copy waited for the daily sweep to see a file another
-    // phone added on a different one.
+    // phone added on a different one. It goes up on the next pass, after the
+    // records that name it: those came in this pass, and content with no
+    // record on a copy reads there as an orphan.
+    let mut relayed: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
     if host.relays_content() && targets.len() >= 2 {
-        let fresh = {
+        let (fresh, next) = {
             let sessions = state.sessions.lock().map_err(|e| e.to_string())?;
-            sessions.get(&silo.id).and_then(|session| {
-                let me = silentsilo_vfs::device_id(&session.conn).ok()?;
-                silentsilo_vfs::versions::content_written_after(
-                    &session.conn,
-                    applied_through,
-                    me,
-                    RELAY_PER_PASS,
-                )
-                .ok()
-            })
+            sessions
+                .get(&silo.id)
+                .and_then(|session| {
+                    let me = silentsilo_vfs::device_id(&session.conn).ok()?;
+                    let cursor = Vfs::new(session)
+                        .get_meta(RELAY_CURSOR)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.parse::<i64>().ok());
+                    // A device that starts relaying starts from now: what
+                    // came before is the daily sweep's.
+                    let cursor = match cursor {
+                        Some(at) => at,
+                        None => session
+                            .conn
+                            .query_row(
+                                "SELECT COALESCE(MAX(rowid), 0) FROM content_versions
+                                  WHERE lamport <= ?1",
+                                [applied_through.min(i64::MAX as u64) as i64],
+                                |row| row.get(0),
+                            )
+                            .ok()?,
+                    };
+                    silentsilo_vfs::versions::content_arrived_after(
+                        &session.conn,
+                        cursor,
+                        me,
+                        RELAY_PER_PASS,
+                    )
+                    .ok()
+                })
+                .map_or((Vec::new(), None), |(fresh, next)| (fresh, Some(next)))
         };
         let paths = silentsilo_vault::VaultPaths::new(root.clone());
-        for blob in fresh.unwrap_or_default() {
-            if paths.blob_path(blob).is_file() {
+        // Content whose record came before it reached any copy (the writer's
+        // pass still uploading), from earlier passes: asked again, a few
+        // times, rather than left to the daily sweep.
+        let waiting: Vec<(Uuid, u32)> = {
+            let sessions = state.sessions.lock().map_err(|e| e.to_string())?;
+            sessions
+                .get(&silo.id)
+                .and_then(|session| Vfs::new(session).get_meta(RELAY_WAITING).ok().flatten())
+                .map(|raw| parse_relay_waiting(&raw))
+                .unwrap_or_default()
+        };
+        let tries: std::collections::HashMap<Uuid, u32> = waiting.iter().copied().collect();
+        let mut still_waiting: Vec<(Uuid, u32)> = Vec::new();
+        let mut asked = std::collections::HashSet::new();
+        for blob in waiting.iter().map(|(b, _)| *b).chain(fresh) {
+            if !asked.insert(blob) || paths.blob_path(blob).is_file() {
                 continue;
             }
             let mut holders: Vec<(Uuid, &dyn ObjectStore)> = Vec::new();
@@ -1991,17 +2057,38 @@ async fn pass(
                     Err(_) => {}
                 }
             }
-            if !lacking || holders.is_empty() {
+            if lacking && holders.is_empty() {
+                let tried = tries.get(&blob).copied().unwrap_or(0) + 1;
+                if tried < RELAY_TRIES && still_waiting.len() < RELAY_PER_PASS {
+                    still_waiting.push((blob, tried));
+                }
+                continue;
+            }
+            if !lacking {
                 continue;
             }
             if sync::fetch_blob_from_targets(&holders, &root, blob, false)
                 .await
                 .is_ok()
             {
+                // Each of them answered that it holds it.
                 for (target, _) in &holders {
                     let _ = silentsilo_vault::record_blob_delivered(&root, blob, *target);
                 }
+                relayed.insert(blob);
             }
+        }
+        // Moved on past what this pass looked at; content no copy held yet
+        // is asked again next pass, and past a few tries it is the daily
+        // sweep's.
+        if let Ok(sessions) = state.sessions.lock()
+            && let Some(session) = sessions.get(&silo.id)
+        {
+            let vfs = Vfs::new(session);
+            if let Some(next) = next {
+                let _ = vfs.set_meta(RELAY_CURSOR, &next.to_string());
+            }
+            let _ = vfs.set_meta(RELAY_WAITING, &format_relay_waiting(&still_waiting));
         }
     }
 
@@ -2014,14 +2101,14 @@ async fn pass(
     // budget on them.
     let upload_until = std::time::Instant::now() + UPLOAD_BUDGET;
     let mut blob_errors: Vec<String> = Vec::new();
-    let mut more_to_do = false;
+    let mut more_to_do = !relayed.is_empty();
     for target in &targets {
         if !pushed_to.contains(&target.id) {
             continue;
         }
         let pending: Vec<Uuid> = silentsilo_vault::list_undelivered_blob_ids(&root, target.id)
             .into_iter()
-            .filter(|blob| state.blob_due(target.id, *blob, now))
+            .filter(|blob| state.blob_due(target.id, *blob, now) && !relayed.contains(blob))
             .collect();
         if pending.is_empty() {
             continue;
@@ -2249,9 +2336,21 @@ async fn pass(
         if unsent {
             crate::versions::settle_policy(state, host, silo, &reachable, true).await;
         }
-        for target in targets.iter().filter(|t| t.role.allows_delete()) {
-            blobs_restored +=
-                run_blob_sweep(state, host, silo, (target.id, &*target.store), &reachable).await?;
+        // A never-delete copy is swept too, to put back what it lost,
+        // and nothing is deleted there.
+        for target in &targets {
+            blobs_restored += run_blob_sweep(
+                state,
+                host,
+                silo,
+                (target.id, &*target.store),
+                &reachable,
+                SweepScope {
+                    deletes: target.role.allows_delete(),
+                    every_copy: every_copy_reached,
+                },
+            )
+            .await?;
         }
     }
 
@@ -2672,6 +2771,27 @@ const BLOB_SWEEP_INTERVAL_SECS: i64 = 24 * 60 * 60;
 
 /// How much new content a pass brings down to send on to other copies.
 const RELAY_PER_PASS: usize = 200;
+const RELAY_CURSOR: &str = "relay_cursor";
+const RELAY_WAITING: &str = "relay_waiting";
+/// Passes a relay asks again for content no copy held yet.
+const RELAY_TRIES: u32 = 10;
+
+fn parse_relay_waiting(raw: &str) -> Vec<(Uuid, u32)> {
+    raw.split(',')
+        .filter_map(|item| {
+            let (id, tries) = item.split_once(':')?;
+            Some((Uuid::parse_str(id).ok()?, tries.parse().ok()?))
+        })
+        .collect()
+}
+
+fn format_relay_waiting(items: &[(Uuid, u32)]) -> String {
+    items
+        .iter()
+        .map(|(id, tries)| format!("{id}:{tries}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 /// How long content stays in storage after this device first saw nothing
 /// point at it. A device that has not synced meanwhile can still write a
@@ -2690,12 +2810,39 @@ const STALE_UPLOAD_AGE: std::time::Duration = std::time::Duration::from_secs(24 
 /// Runs after a successful pass, when the referenced set is trustworthy.
 /// Also aborts unfinished uploads older than [`STALE_UPLOAD_AGE`].
 /// Errors are swallowed: housekeeping. Returns how many blobs went back.
+/// The order a sweep tries to put back missing content in, a capped share a
+/// day: content no copy had last time after the rest, the one asked longest
+/// ago first; the rest in an order that changes every day. In id order, the
+/// same lost content took the whole share every day whenever it could not be
+/// noted as lost (a copy resting), and content that could come back never
+/// did.
+fn restore_order(missing: &mut [Uuid], absent: &std::collections::HashMap<Uuid, usize>, day: i64) {
+    let spread = |id: &Uuid| {
+        (id.as_u128() ^ (day as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835))
+            .wrapping_mul(0xD6E8_FEB8_6659_FD93_A5B4_0AE8_37D8_1C4F)
+    };
+    missing.sort_by_key(|id| (absent.get(id).map_or((0, 0), |at| (1, *at)), spread(id)));
+}
+
+/// What one daily sweep of a copy may do.
+#[derive(Clone, Copy)]
+struct SweepScope {
+    /// The copy allows deletes: unreferenced content, unfinished uploads and
+    /// versions no longer wanted go. A never-delete copy is only listed, to
+    /// put back what it lost.
+    deletes: bool,
+    /// Every copy that has to hold a record was reached this pass, so content
+    /// none of them had can be noted as found nowhere.
+    every_copy: bool,
+}
+
 async fn run_blob_sweep(
     state: &AppState,
     host: &dyn Host,
     silo: &SiloEntry,
     target: (Uuid, &dyn ObjectStore),
     reachable: &[(Uuid, &dyn ObjectStore)],
+    scope: SweepScope,
 ) -> Result<usize, String> {
     let (target, store) = target;
     let now = std::time::SystemTime::now()
@@ -2724,15 +2871,20 @@ async fn run_blob_sweep(
         }
         // Attachments included: they have no row in `files`, so the bare
         // tree set reads them as orphans and the sweep deletes them.
+        // Graces count by the sweep's clock, which a jump of the device's
+        // clock moves only a step at a time.
+        let Ok(clock) = silentsilo_vfs::snapshot::sweep_clock(&session.conn, target, now) else {
+            return Ok(0);
+        };
         let (Ok(referenced), Ok(first_seen)) = (
             Vfs::new(session).referenced_blobs_with_attachments(),
-            silentsilo_vfs::snapshot::gc_first_seen(&session.conn, target, now),
+            silentsilo_vfs::snapshot::gc_first_seen(&session.conn, target, clock),
         ) else {
             return Ok(0);
         };
-        (referenced, first_seen)
+        (referenced, first_seen, clock)
     };
-    let (referenced, first_seen) = plan;
+    let (referenced, first_seen, clock) = plan;
     // Once a day per copy, and it lists everything there.
     report_progress(
         state,
@@ -2747,7 +2899,9 @@ async fn run_blob_sweep(
 
     // With the blob sweep because it deletes too, and lists: once a day, and
     // only on a target whose role allows deletes.
-    if let Err(e) = sync::abort_stale_uploads(store, STALE_UPLOAD_AGE).await {
+    if scope.deletes
+        && let Err(e) = sync::abort_stale_uploads(store, STALE_UPLOAD_AGE).await
+    {
         host.warn(
             "sweep",
             &format!("unfinished uploads were not cleared: {e}"),
@@ -2761,6 +2915,9 @@ async fn run_blob_sweep(
         .filter(|(id, _)| *id != target)
         .map(|(_, store)| *store)
         .collect();
+    // Copied to a never-delete copy too (one added later or emptied lacks
+    // them), where nothing is deleted.
+    let mut more_versions = false;
     let pending = keep_earlier_versions(
         state,
         host,
@@ -2768,7 +2925,9 @@ async fn run_blob_sweep(
         (target, store),
         &others,
         &referenced,
-        now,
+        clock,
+        scope.deletes,
+        &mut more_versions,
     )
     .await;
 
@@ -2777,9 +2936,11 @@ async fn run_blob_sweep(
     // (a copy that failed, or one past this sweep's share): `blobs/` is its
     // only place there. Not knowing which those are, nothing goes.
     let due: std::collections::HashSet<Uuid> = match &pending {
+        // A never-delete copy: nothing goes, whatever the listing says.
+        _ if !scope.deletes => std::collections::HashSet::new(),
         Some(pending) => first_seen
             .iter()
-            .filter(|(id, seen)| now - **seen >= BLOB_SWEEP_GRACE_SECS && !pending.contains(id))
+            .filter(|(id, seen)| clock - **seen >= BLOB_SWEEP_GRACE_SECS && !pending.contains(id))
             .map(|(id, _)| *id)
             .collect(),
         None => std::collections::HashSet::new(),
@@ -2791,6 +2952,15 @@ async fn run_blob_sweep(
 
     let listed: std::collections::HashSet<Uuid> = outcome.listed.iter().copied().collect();
     let mut missing: Vec<Uuid> = referenced.difference(&listed).copied().collect();
+    // Not there now, whatever was delivered once: what this device holds
+    // stays here and goes again with the next push, rather than waiting on
+    // the daily share below while the cache could let it go.
+    if let Err(e) = silentsilo_vault::forget_lost_blobs(&silo.path, target, &missing) {
+        host.warn(
+            "sweep",
+            &format!("content missing from a copy not marked: {e}"),
+        );
+    }
     // Content no copy had last time goes after the rest, the one asked
     // longest ago first: the share of each sweep is capped, and taken in id
     // order it was spent on the same lost content every day, so content
@@ -2801,9 +2971,9 @@ async fn run_blob_sweep(
             .enumerate()
             .map(|(at, id)| (id, at))
             .collect();
-    missing.sort_by_key(|id| (absent.get(id).map_or((0, 0), |at| (1, *at)), *id));
-    let restored = if missing.is_empty() {
-        0
+    restore_order(&mut missing, &absent, now / 86_400);
+    let (restored, unavailable) = if missing.is_empty() {
+        (0, 0)
     } else {
         let others: Vec<(Uuid, &dyn ObjectStore)> = reachable
             .iter()
@@ -2812,12 +2982,21 @@ async fn run_blob_sweep(
             .collect();
         let put_back =
             sync::restore_missing_blobs((target, store), &others, &silo.path, &missing).await;
-        // Every copy was read for this sweep, so none of them has these.
-        for blob in &put_back.unavailable {
-            let _ = silentsilo_vault::record_blob_absent(&silo.path, *blob);
+        // Found nowhere only when every copy was reached: one resting or
+        // unopened this pass may hold it.
+        if scope.every_copy {
+            for blob in &put_back.unavailable {
+                let _ = silentsilo_vault::record_blob_absent(&silo.path, *blob);
+            }
         }
-        put_back.restored.len()
+        (put_back.restored.len(), put_back.unavailable.len())
     };
+    // A full share done with more waiting: sweep again next pass instead of
+    // tomorrow, so a copy added after the cache let go, or one the provider
+    // emptied, fills in passes rather than in months. Content found nowhere
+    // does not count, or a lost file would list the copy on every pass.
+    let again = more_versions
+        || (restored >= sync::RESTORE_PER_PASS && missing.len() > restored + unavailable);
 
     let mut sessions = state.sessions.lock().map_err(|e| e.to_string())?;
     let Some(session) = sessions.get_mut(&silo.id) else {
@@ -2826,13 +3005,26 @@ async fn run_blob_sweep(
         // the safe direction.
         return Ok(restored);
     };
-    let seen = outcome
-        .candidates
-        .into_iter()
-        .map(|id| (id, first_seen.get(&id).copied().unwrap_or(now)))
-        .collect();
+    let _ = silentsilo_vfs::snapshot::record_copy_missing(
+        &session.conn,
+        target,
+        missing.len().saturating_sub(restored),
+    );
+    // No grace is counted on a never-delete copy: turned back to ordinary,
+    // what it kept waits the whole grace from then rather than going at once.
+    let seen = if scope.deletes {
+        outcome
+            .candidates
+            .into_iter()
+            .map(|id| (id, first_seen.get(&id).copied().unwrap_or(clock)))
+            .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
     let _ = silentsilo_vfs::snapshot::set_gc_first_seen(&mut session.conn, target, &seen);
-    let _ = silentsilo_vfs::snapshot::record_sweep(&session.conn, target, now);
+    if !again {
+        let _ = silentsilo_vfs::snapshot::record_sweep(&session.conn, target, now);
+    }
     Ok(restored)
 }
 
@@ -2847,6 +3039,7 @@ async fn run_blob_sweep(
 /// Returns the versions this copy should keep and does not hold under
 /// `versions/` after this sweep, which the blob sweep must leave in
 /// `blobs/`; `None` when that could not be worked out.
+#[allow(clippy::too_many_arguments)]
 async fn keep_earlier_versions(
     state: &AppState,
     host: &dyn Host,
@@ -2855,6 +3048,8 @@ async fn keep_earlier_versions(
     others: &[&dyn ObjectStore],
     referenced: &std::collections::HashSet<Uuid>,
     now: i64,
+    deletes: bool,
+    more: &mut bool,
 ) -> Option<std::collections::HashSet<Uuid>> {
     let (target, store) = target;
     let settled =
@@ -2869,9 +3064,10 @@ async fn keep_earlier_versions(
     let plan = {
         let sessions = state.sessions.lock().ok()?;
         let session = sessions.get(&silo.id)?;
-        let (Ok(wanted), Ok(first_seen)) = (
+        let (Ok(wanted), Ok(first_seen), Ok(known)) = (
             silentsilo_vfs::versions::versions_to_keep(&session.conn, keep, newer_than),
             silentsilo_vfs::snapshot::version_gc_first_seen(&session.conn, target),
+            silentsilo_vfs::versions::version_blobs(&session.conn),
         ) else {
             return None;
         };
@@ -2879,13 +3075,17 @@ async fn keep_earlier_versions(
             .into_iter()
             .filter(|id| !referenced.contains(id))
             .collect();
-        (wanted, first_seen)
+        (wanted, first_seen, known)
     };
-    let (wanted, first_seen) = plan;
+    let (wanted, first_seen, known) = plan;
     // A policy from a later release may keep more than this build would.
+    // Only content this device's history places is deleted: one that joined
+    // from a snapshot an older release wrote may lack earlier edits another
+    // device still lists.
     let due: std::collections::HashSet<Uuid> = first_seen
         .iter()
-        .filter(|(_, seen)| !settled.hold && now - **seen >= BLOB_SWEEP_GRACE_SECS)
+        .filter(|(id, _)| known.contains(id))
+        .filter(|(_, seen)| deletes && !settled.hold && now - **seen >= BLOB_SWEEP_GRACE_SECS)
         .map(|(id, _)| *id)
         .collect();
 
@@ -2900,6 +3100,9 @@ async fn keep_earlier_versions(
             return Some(wanted.into_iter().collect());
         }
     };
+    // A full share either way: more may be waiting for the next pass.
+    *more = outcome.copied.len() >= sync::versions::VERSIONS_PER_SWEEP
+        || outcome.deleted.len() >= sync::versions::VERSIONS_PER_SWEEP;
     for (id, e) in &outcome.failed {
         host.warn("versions", &format!("version {id}: {e}"));
     }
@@ -2919,7 +3122,8 @@ async fn keep_earlier_versions(
     // later release's policy no longer checks after a key rotation, a copy
     // that could not be read answers again) every candidate waits the whole
     // grace from then, rather than going at once.
-    let seen = if settled.hold {
+    // Nor on a never-delete copy, for the same reason.
+    let seen = if settled.hold || !deletes {
         std::collections::HashMap::new()
     } else {
         outcome
@@ -2962,13 +3166,17 @@ fn prune_local_versions(state: &AppState, silo: &SiloEntry, now: i64) {
     if last.is_some_and(|at| (0..BLOB_SWEEP_INTERVAL_SECS).contains(&(now - at))) {
         return;
     }
+    let Ok(clock) = silentsilo_vfs::snapshot::sweep_clock(&session.conn, LOCAL_VERSIONS, now)
+    else {
+        return;
+    };
     let policy = crate::versions::local_policy(session);
     let keep = policy
         .as_ref()
         .map_or(silentsilo_vfs::versions::VERSIONS_KEPT, |p| {
             usize::from(p.keep)
         });
-    let newer_than = policy.as_ref().and_then(|p| p.newer_than(now));
+    let newer_than = policy.as_ref().and_then(|p| p.newer_than(clock));
     let (Ok(referenced), Ok(wanted), Ok(versions), Ok(first_seen)) = (
         Vfs::new(session).referenced_blobs_with_attachments(),
         silentsilo_vfs::versions::versions_to_keep(&session.conn, keep, newer_than)
@@ -2985,8 +3193,8 @@ fn prune_local_versions(state: &AppState, silo: &SiloEntry, now: i64) {
         {
             continue;
         }
-        let first = first_seen.get(&blob).copied().unwrap_or(now);
-        if now - first >= BLOB_SWEEP_GRACE_SECS {
+        let first = first_seen.get(&blob).copied().unwrap_or(clock);
+        if clock - first >= BLOB_SWEEP_GRACE_SECS {
             let _ = silentsilo_vault::remove_blob_from_cache(&silo.path, blob);
         } else {
             seen.insert(blob, first);
@@ -3008,6 +3216,32 @@ fn the_pass_runs_on_any_thread(state: &AppState, host: &dyn Host, silo: &SiloEnt
     fn send<T: Send>(_: T) {}
     send(run_sync_pass(state, host, silo));
     send(sync_now(state, host, silo));
+}
+
+#[cfg(test)]
+mod restore_order_tests {
+    use super::restore_order;
+    use std::collections::{HashMap, HashSet};
+    use uuid::Uuid;
+
+    #[test]
+    fn the_share_moves_every_day_and_content_lost_before_goes_last() {
+        let ids: Vec<Uuid> = (1..=300u128).map(Uuid::from_u128).collect();
+        let first = |day: i64| -> HashSet<Uuid> {
+            let mut order = ids.clone();
+            restore_order(&mut order, &HashMap::new(), day);
+            order.into_iter().take(100).collect()
+        };
+        let (one, two) = (first(1), first(2));
+        assert_ne!(one, two, "the same share two days running");
+        let seen: HashSet<Uuid> = (1..=10).flat_map(first).collect();
+        assert!(seen.len() > 250, "{} reached in ten days", seen.len());
+
+        let absent: HashMap<Uuid, usize> = [(ids[0], 0)].into_iter().collect();
+        let mut order = ids.clone();
+        restore_order(&mut order, &absent, 1);
+        assert_eq!(order.last(), Some(&ids[0]));
+    }
 }
 
 #[cfg(test)]
@@ -3108,7 +3342,11 @@ mod tests {
         };
         let id = Uuid::new_v4();
         let all: Vec<(Uuid, &dyn ObjectStore)> = vec![(id, &store)];
-        let sweep = || run_blob_sweep(&state, &Quiet, &silo, (id, &store), &all);
+        let scope = SweepScope {
+            deletes: true,
+            every_copy: true,
+        };
+        let sweep = || run_blob_sweep(&state, &Quiet, &silo, (id, &store), &all, scope);
 
         sweep().await.unwrap();
         // One request per prefix: blobs/, snapshots/, inbox/, versions/.

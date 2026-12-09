@@ -193,6 +193,10 @@ impl ObjectStore for FolderStore {
         Ok(())
     }
 
+    fn copies_in_place(&self) -> bool {
+        true
+    }
+
     async fn copy(&self, from: &str, to: &str) -> Result<(), StoreError> {
         let source = self.path_for(from)?;
         self.download(&source, from).await?;

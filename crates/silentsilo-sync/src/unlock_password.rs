@@ -255,7 +255,7 @@ pub async fn settle_password_envelope(
     // Passed on to the copies that lack it first, so a device that reaches
     // only those follows the removal too.
     let stores: Vec<&dyn ObjectStore> = targets.iter().map(|(store, _)| *store).collect();
-    crate::key_sync::settle_marker(&stores, kek, PASSWORD_MARKER_ID).await;
+    crate::key_sync::settle_marker(&stores, kek, dek, PASSWORD_MARKER_ID).await;
     let mut removed_at: Option<i64> = None;
     for (store, _) in targets {
         if let Ok(Some(at)) = password_removed_at(*store, kek).await {
@@ -299,9 +299,19 @@ pub async fn settle_password_envelope(
             continue;
         };
         let dead = removed_at.is_some_and(|off| found.created_at <= off);
+        // Deleted only where this copy's own marker covers it: a proven
+        // marker has just been passed to every copy, and one without a proof
+        // (from 1.12 or 1.13) acts on its own copy only, or a device on
+        // another copy alone would publish it again on every pass.
+        let dead_here = dead
+            && password_removed_at(*store, kek)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|off| found.created_at <= off);
         let current = found.is_authentic_now(kek, dek);
         let left_by_rotation = !current && found.is_authentic(kek);
-        if (dead || left_by_rotation) && *allows_delete {
+        if (dead_here || left_by_rotation) && *allows_delete {
             let _ = delete_password_envelope(*store).await;
         }
         if dead || left_by_rotation {
@@ -342,6 +352,26 @@ pub async fn remove_password(
     kek: &ContentKek,
     vault_root: &std::path::Path,
 ) -> Result<i64, SyncError> {
+    remove_password_marked(targets, kek, None, vault_root).await
+}
+
+/// [`remove_password`] leaving a marker proven under `dek`, which other
+/// devices pass on to the copies that lack it.
+pub async fn remove_password_by(
+    targets: &[(&dyn ObjectStore, bool)],
+    kek: &ContentKek,
+    dek: &MasterDek,
+    vault_root: &std::path::Path,
+) -> Result<i64, SyncError> {
+    remove_password_marked(targets, kek, Some(dek), vault_root).await
+}
+
+async fn remove_password_marked(
+    targets: &[(&dyn ObjectStore, bool)],
+    kek: &ContentKek,
+    dek: Option<&MasterDek>,
+    vault_root: &std::path::Path,
+) -> Result<i64, SyncError> {
     // At or after the envelope this device holds, so the marker covers it
     // even when this clock is behind the one that made it; never past the
     // limit every device reads markers with.
@@ -353,7 +383,11 @@ pub async fn remove_password(
     let at = at.min(now.saturating_add(MARKER_AHEAD_SECS));
     let mut marked = 0;
     for (store, allows_delete) in targets {
-        if crate::mark_password_removed(*store, kek, at).await.is_err() {
+        let written = match dek {
+            Some(dek) => crate::mark_password_removed_by(*store, kek, dek, at).await,
+            None => crate::mark_password_removed(*store, kek, at).await,
+        };
+        if written.is_err() {
             continue;
         }
         marked += 1;

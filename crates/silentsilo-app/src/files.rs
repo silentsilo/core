@@ -143,6 +143,31 @@ pub async fn decrypt_to_file(
     Ok(file)
 }
 
+/// [`import_file`] as a new file whatever is in the folder: a name a live
+/// entry there already has gets " (2)" and on. For content arriving from
+/// outside under a name it chose itself (a photo just taken, a file another
+/// app shared, two named `image.jpg`), which [`import_file`] would record as
+/// a new version of an unrelated file.
+pub fn import_new_file(
+    state: &AppState,
+    silo: &SiloEntry,
+    folder_id: Uuid,
+    source: &mut dyn std::io::Read,
+    name: &str,
+    mime_type: Option<&str>,
+) -> Result<FileEntry, String> {
+    let name = {
+        let sessions = state.sessions.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .get(&silo.id)
+            .ok_or_else(|| silentsilo_core::CoreError::VaultLocked.to_string())?;
+        Vfs::new(session)
+            .free_file_name(folder_id, name)
+            .map_err(|e| e.to_string())?
+    };
+    import_file(state, silo, folder_id, source, &name, mime_type)
+}
+
 /// Adds a file from this device to `folder_id`: sealed into the blob store
 /// with no lock held, since encrypting a large file under the sessions lock
 /// freezes the interface, then one short lock for its record. The next sync
@@ -233,7 +258,10 @@ pub fn release_purged_blobs(
     root: &std::path::Path,
     blob_ids: &[Uuid],
 ) {
-    let has_storage = !host.targets(silo_id).is_empty();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let has_storage = silentsilo_vault::has_storage(root, !host.targets(silo_id).is_empty(), now);
     for blob_id in blob_ids {
         if let Err(e) = silentsilo_vault::release_purged_blob(root, *blob_id, has_storage) {
             host.warn(

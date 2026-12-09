@@ -333,6 +333,36 @@ impl WebDavStore {
         Ok(())
     }
 
+    /// One object's size as a depth-0 `PROPFIND` lists it.
+    async fn listed_size(&self, key: &str) -> Option<i64> {
+        let response = self
+            .request(
+                Method::from_bytes(b"PROPFIND").unwrap(),
+                &self.url_for(key).ok()?,
+            )
+            .header("Depth", "0")
+            .header("Content-Type", "application/xml")
+            .body(
+                r#"<?xml version="1.0"?>
+<d:propfind xmlns:d="DAV:"><d:prop>
+  <d:getcontentlength/><d:resourcetype/>
+</d:prop></d:propfind>"#,
+            )
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let body = read_listing(response, key).await.ok()?;
+        parse_multistatus(&body, &self.base_path)
+            .ok()?
+            .into_iter()
+            .find(|e| !e.is_collection && e.key == key)
+            .map(|e| e.size)
+            .filter(|size| *size > 0)
+    }
+
     /// Whether a collection is there, asked with a depth-0 `PROPFIND`.
     async fn collection_exists(&self, url: &str) -> bool {
         let url = format!("{}/", url.trim_end_matches('/'));
@@ -567,6 +597,10 @@ impl ObjectStore for WebDavStore {
         Ok(())
     }
 
+    fn copies_in_place(&self) -> bool {
+        true
+    }
+
     async fn copy(&self, from: &str, to: &str) -> Result<(), StoreError> {
         self.ensure_parents(to).await?;
         let response = self
@@ -606,14 +640,18 @@ impl ObjectStore for WebDavStore {
         if !response.status().is_success() {
             return Err(Self::map_status(response.status(), key));
         }
-        Ok(Some(
-            response
-                .headers()
-                .get(reqwest::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
-        ))
+        let length = response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<i64>().ok());
+        if let Some(length) = length {
+            return Ok(Some(length));
+        }
+        // No Content-Length on a HEAD: the size the server lists, so an
+        // upload cut short is seen as such and sent again. 0 when that says
+        // nothing either, which callers read as "there, size unknown".
+        Ok(Some(self.listed_size(key).await.unwrap_or(0)))
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
@@ -1066,6 +1104,52 @@ mod tests {
             1,
             "a sibling was listed as a child"
         );
+    }
+
+    /// A HEAD with no Content-Length: the size comes from the listing, so a
+    /// short upload left by an interruption reads as short.
+    #[tokio::test]
+    async fn a_head_without_a_length_asks_the_listing_for_the_size() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let body = r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">
+<d:response><d:href>/dav/blobs/a.sslo</d:href><d:propstat><d:prop><d:getcontentlength>12</d:getcontentlength><d:resourcetype/></d:prop></d:propstat></d:response>
+</d:multistatus>"#;
+            while let Ok((mut socket, _)) = server.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let reply = if buf[..n].starts_with(b"HEAD") {
+                    "HTTP/1.1 200 OK
+Transfer-Encoding: chunked
+Connection: close
+
+0
+
+"
+                    .to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 207 Multi-Status
+Content-Type: application/xml
+Content-Length: {}
+Connection: close
+
+{body}",
+                        body.len()
+                    )
+                };
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        let store = WebDavStore::new(WebDavConfig {
+            url: format!("http://127.0.0.1:{port}/dav"),
+            username: "a".into(),
+            password: "b".into(),
+        })
+        .unwrap();
+        assert_eq!(store.head("blobs/a.sslo").await.unwrap(), Some(12));
     }
 
     /// A redirect to another address is not followed: the credentials and

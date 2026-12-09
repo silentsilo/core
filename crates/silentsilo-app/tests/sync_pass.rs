@@ -776,6 +776,53 @@ async fn a_device_that_missed_a_new_recovery_code_does_not_put_the_old_one_back(
 }
 
 #[tokio::test]
+async fn an_ordinary_copy_on_this_device_loses_a_dead_envelope_whatever_another_device_keeps() {
+    // A keeps the copy never-delete and says so in storage; B uses it as an
+    // ordinary copy. A code turned off must not stay usable there for
+    // releases that do not read the marker: B deletes its envelope, as it
+    // did before the role was shared.
+    let storage = tempfile::tempdir().unwrap();
+    let a = Device::new(Uuid::new_v4(), None);
+    let b = Device::new(a.vault_id(), Some(a.keys()));
+    *a.host.targets.lock().unwrap() = vec![folder_target(
+        storage.path().to_path_buf(),
+        TargetRole::Archive,
+    )];
+    *b.host.targets.lock().unwrap() = vec![folder_target(
+        storage.path().to_path_buf(),
+        TargetRole::Working,
+    )];
+    let (dek, kek) = a.keys();
+    let store = silentsilo_store::FolderStore::new(storage.path().to_path_buf());
+
+    let (_, mut old) = silentsilo_vault::create_recovery_envelope(&dek, &kek).unwrap();
+    old.created_at = 100;
+    old.authenticate(&kek, &dek);
+    silentsilo_vault::save_recovery_envelope(&a.silo.path, &old).unwrap();
+    silentsilo_vault::save_recovery_envelope(&b.silo.path, &old).unwrap();
+    a.pass().await;
+    b.pass().await;
+    assert!(
+        silentsilo_sync::fetch_recovery_envelope(&store)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    silentsilo_sync::mark_recovery_disabled_by(&store, &kek, &dek, 150)
+        .await
+        .unwrap();
+    b.pass().await;
+    assert!(
+        silentsilo_sync::fetch_recovery_envelope(&store)
+            .await
+            .unwrap()
+            .is_none(),
+        "the envelope of a code turned off stayed on a copy this device keeps as ordinary"
+    );
+}
+
+#[tokio::test]
 async fn a_recovery_code_turned_off_stays_off_on_a_device_that_had_not_heard() {
     let storage = tempfile::tempdir().unwrap();
     let target = || folder_target(storage.path().to_path_buf(), TargetRole::Working);
@@ -1183,4 +1230,140 @@ async fn storage_emptied_and_connected_again_gets_the_content_back() {
         .unwrap_or(0);
     assert!(records > 0, "the records were not sent again");
     assert!(blob.is_file(), "the content was not sent again");
+}
+
+#[tokio::test]
+async fn a_shared_never_delete_role_does_not_change_the_key_vote() {
+    // An archive left on the old key, retired; then the working copy is
+    // marked never-delete for every device. The vote still counts it as
+    // this device's working copy: the archive stays retired, and nothing
+    // sends the device to rejoin.
+    let archive = tempfile::tempdir().unwrap();
+    let working = tempfile::tempdir().unwrap();
+    let device = Device::new(Uuid::new_v4(), None);
+    *device.host.targets.lock().unwrap() = vec![
+        folder_target(archive.path().to_path_buf(), TargetRole::Archive),
+        folder_target(working.path().to_path_buf(), TargetRole::Working),
+    ];
+    device.make_folder("Documents");
+    assert!(!device.pass().await.needs_rejoin);
+    left_under_another_key(archive.path(), 9_999_999).await;
+    let second = device.pass().await;
+    assert!(!second.needs_rejoin, "{second:?}");
+    let archive_id = folder_target(archive.path().to_path_buf(), TargetRole::Archive)
+        .config
+        .target_id();
+    let retired = |d: &Device| {
+        silentsilo_vfs::target_retired(
+            &d.state.sessions.lock().unwrap()[&d.silo.id].conn,
+            archive_id,
+        )
+        .unwrap()
+    };
+    assert!(
+        retired(&device),
+        "the archive on the old key was not retired"
+    );
+    let written = |dir: &std::path::Path| -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.join("destination")];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                if entry.path().is_dir() {
+                    stack.push(entry.path());
+                } else {
+                    out.push((entry.path(), std::fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
+    };
+    let before = written(archive.path());
+
+    let working_id = folder_target(working.path().to_path_buf(), TargetRole::Working)
+        .config
+        .target_id();
+    silentsilo_app::destination::set_role(
+        &device.state,
+        &device.host,
+        &device.silo,
+        working_id,
+        true,
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let report = device.pass().await;
+        assert!(!report.needs_rejoin, "{report:?}");
+    }
+    assert!(retired(&device), "the archive came back into the pass");
+    assert_eq!(
+        written(archive.path()),
+        before,
+        "a retired copy was written to"
+    );
+}
+
+#[tokio::test]
+async fn a_host_that_does_not_relay_leaves_other_copies_to_the_sweep() {
+    // The fake host here is a phone's: it does not relay.
+    let (d, e) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let phone = Device::new(Uuid::new_v4(), None);
+    *phone.host.targets.lock().unwrap() = vec![
+        folder_target(d.path().to_path_buf(), TargetRole::Working),
+        folder_target(e.path().to_path_buf(), TargetRole::Working),
+    ];
+    let (dek, kek) = phone.keys();
+    let other = Device::new(phone.vault_id(), Some((dek, kek)));
+    *other.host.targets.lock().unwrap() =
+        vec![folder_target(d.path().to_path_buf(), TargetRole::Working)];
+    phone.pass().await;
+    other.pass().await;
+    let folder = {
+        let sessions = other.state.sessions.lock().unwrap();
+        Vfs::new(&sessions[&other.silo.id])
+            .root_folder_id()
+            .unwrap()
+    };
+    let file = silentsilo_app::files::import_file(
+        &other.state,
+        &other.silo,
+        folder,
+        &mut &b"from the other"[..],
+        "a.txt",
+        None,
+    )
+    .unwrap();
+    other.pass().await;
+    phone.pass().await;
+    phone.pass().await;
+    assert!(
+        !e.path()
+            .join(format!("blobs/{}.sslo", file.blob_id))
+            .exists(),
+        "a phone brought content down to send it on"
+    );
+}
+
+#[tokio::test]
+async fn a_list_that_reads_empty_once_is_not_a_silo_without_storage() {
+    // The keyring answered nothing for one moment: content a purge left,
+    // not yet sent, stays for the push that follows.
+    let storage = tempfile::tempdir().unwrap();
+    let a = Device::new(Uuid::new_v4(), None);
+    *a.host.targets.lock().unwrap() = vec![folder_target(
+        storage.path().to_path_buf(),
+        TargetRole::Working,
+    )];
+    a.pass().await;
+    let saved = std::mem::take(&mut *a.host.targets.lock().unwrap());
+    let blob = a.import_and_purge();
+    assert!(
+        a.holds_blob(blob),
+        "content a purge left was deleted while the list could not be read"
+    );
+    *a.host.targets.lock().unwrap() = saved;
+    a.pass().await;
+    assert!(storage_holds_blob(storage.path(), blob));
 }

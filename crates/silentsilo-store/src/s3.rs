@@ -102,6 +102,10 @@ impl ObjectStore for S3Client {
             .map_err(map)
     }
 
+    fn copies_in_place(&self) -> bool {
+        true
+    }
+
     async fn copy(&self, from: &str, to: &str) -> Result<(), StoreError> {
         let Some(size) = S3Client::head(self, from).await.map_err(map)? else {
             return Err(StoreError::NotFound(from.to_string()));

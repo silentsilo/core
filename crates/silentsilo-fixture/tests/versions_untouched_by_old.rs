@@ -202,3 +202,19 @@ leaves_versions_alone!(
     "1.11.8",
     |_| {}
 );
+leaves_versions_alone!(
+    core_1_12_0_leaves_versions_alone,
+    silentsilo_store_v1_12_0,
+    silentsilo_sync_v1_12_0,
+    silentsilo_vault_v1_12_0,
+    "1.12.0",
+    |_| {}
+);
+leaves_versions_alone!(
+    core_1_13_0_leaves_versions_alone,
+    silentsilo_store_v1_13_0,
+    silentsilo_sync_v1_13_0,
+    silentsilo_vault_v1_13_0,
+    "1.13.0",
+    |_| {}
+);

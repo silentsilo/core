@@ -33,9 +33,10 @@ mod key_sync;
 pub use error::SyncError;
 pub use key_sync::{
     KeyReconcile, PASSWORD_MARKER_ID, RECOVERY_MARKER_ID, REVOKED_PREFIX, RevocationMarks,
-    is_key_revoked, mark_password_removed, mark_recovery_disabled, plausible_credential_id,
-    reconcile_key_envelopes, reconcile_key_envelopes_with, recovery_off_date, revocation_marks,
-    revocation_marks_proven, revoked_at,
+    is_key_revoked, mark_password_removed, mark_password_removed_by, mark_recovery_disabled,
+    mark_recovery_disabled_by, marker_proven, plausible_credential_id, reconcile_key_envelopes,
+    reconcile_key_envelopes_with, recovery_off_date, revocation_marks, revocation_marks_proven,
+    revoked_at,
 };
 pub mod destination;
 pub mod unlock_password;
@@ -2335,7 +2336,7 @@ pub async fn abort_stale_uploads(
 }
 
 /// How many missing blobs one pass puts back per target.
-const RESTORE_PER_PASS: usize = 100;
+pub const RESTORE_PER_PASS: usize = 100;
 
 /// What [`restore_missing_blobs`] put back.
 #[derive(Debug, Default, Clone)]
@@ -3058,17 +3059,25 @@ pub async fn settle_recovery_envelope(
         .saturating_add(silentsilo_vault::RECOVERY_AHEAD_SECS);
 
     let stores: Vec<&dyn ObjectStore> = targets.iter().map(|(store, _)| *store).collect();
-    let disabled_at = crate::key_sync::settle_marker(&stores, kek, RECOVERY_MARKER_ID).await;
+    let disabled_at = crate::key_sync::settle_marker(&stores, kek, dek, RECOVERY_MARKER_ID).await;
     if let Some(off) = disabled_at {
         if recovery.as_ref().is_some_and(|r| r.created_at <= off) {
             silentsilo_vault::clear_recovery_envelope(vault_root);
             recovery = None;
             settlement.turned_off_elsewhere = true;
         }
+        // Only where this copy's own marker covers it, as for the password:
+        // a proven marker has just reached every copy, and one without a
+        // proof acts on its own copy only.
         for (store, allows_delete) in targets {
+            let here = match crate::key_sync::marker_bytes(*store, RECOVERY_MARKER_ID).await {
+                Ok(Some(bytes)) => crate::key_sync::marker_date(&bytes, kek, RECOVERY_MARKER_ID),
+                _ => None,
+            };
             if *allows_delete
+                && let Some(here) = here
                 && let Ok(Some(held)) = fetch_recovery_envelope(*store).await
-                && held.created_at <= off
+                && held.created_at <= here
             {
                 let _ = revoke_recovery_envelope(*store).await;
             }
@@ -3165,9 +3174,9 @@ pub async fn fetch_recovery_envelope(
 
 /// Every recovery envelope `stores` hold, newest first, each once. For a
 /// code typed on a device whose own envelope does not take it: the code may
-/// have been made on a device that reaches other copies than the first.
-/// Pass the copies that allow deletes first: a never-delete copy can keep
-/// the envelope of a code since turned off.
+/// have been made on a device that reaches other copies than the first. An
+/// envelope a code opens is not enough: check [`recovery_turned_off_since`],
+/// since a never-delete copy keeps the envelope of a code turned off.
 pub async fn stored_recovery_envelopes(stores: &[&dyn ObjectStore]) -> Vec<RecoveryEnvelope> {
     let mut found: Vec<RecoveryEnvelope> = Vec::new();
     for store in stores {
@@ -3187,12 +3196,25 @@ pub async fn stored_recovery_envelopes(stores: &[&dyn ObjectStore]) -> Vec<Recov
 pub async fn recovery_turned_off_since(
     stores: &[&dyn ObjectStore],
     kek: &ContentKek,
+    dek: &MasterDek,
     created_at: i64,
 ) -> bool {
     for store in stores {
-        if let Ok(Some(off)) = revoked_at(*store, kek, RECOVERY_MARKER_ID).await
-            && off >= created_at
-        {
+        let Ok(Some(bytes)) = crate::key_sync::marker_bytes(*store, RECOVERY_MARKER_ID).await
+        else {
+            continue;
+        };
+        // A proven one counts whatever this clock says: a device whose clock
+        // is behind would otherwise read it as dated ahead and let the code
+        // in. One that is not proven counts within the usual slack, as in a
+        // pass, so a marker dated at the end of time cannot refuse every
+        // code made from now on.
+        let off = if marker_proven(&bytes, kek, dek, RECOVERY_MARKER_ID) {
+            crate::key_sync::marker_date_as_written(&bytes, kek, RECOVERY_MARKER_ID)
+        } else {
+            crate::key_sync::marker_date(&bytes, kek, RECOVERY_MARKER_ID)
+        };
+        if off.is_some_and(|off| off >= created_at) {
             return true;
         }
     }

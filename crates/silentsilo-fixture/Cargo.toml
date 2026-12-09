@@ -62,6 +62,18 @@ silentsilo-store-v1_10_4 = { package = "silentsilo-store", git = "https://github
 silentsilo-vault-v1_11_8 = { package = "silentsilo-vault", git = "https://github.com/silentsilo/core", tag = "v1.11.8" }
 silentsilo-sync-v1_11_8 = { package = "silentsilo-sync", git = "https://github.com/silentsilo/core", tag = "v1.11.8" }
 silentsilo-store-v1_11_8 = { package = "silentsilo-store", git = "https://github.com/silentsilo/core", tag = "v1.11.8" }
+# The cores desktop 1.7 and the phones 1.5 ship (1.12.0), and desktop 1.8
+# and the phones 1.6 (1.13.0): the releases most devices run when this one
+# arrives.
+silentsilo-vault-v1_12_0 = { package = "silentsilo-vault", git = "https://github.com/silentsilo/core", tag = "v1.12.0" }
+silentsilo-sync-v1_12_0 = { package = "silentsilo-sync", git = "https://github.com/silentsilo/core", tag = "v1.12.0" }
+silentsilo-store-v1_12_0 = { package = "silentsilo-store", git = "https://github.com/silentsilo/core", tag = "v1.12.0" }
+silentsilo-vault-v1_13_0 = { package = "silentsilo-vault", git = "https://github.com/silentsilo/core", tag = "v1.13.0" }
+silentsilo-sync-v1_13_0 = { package = "silentsilo-sync", git = "https://github.com/silentsilo/core", tag = "v1.13.0" }
+silentsilo-store-v1_13_0 = { package = "silentsilo-store", git = "https://github.com/silentsilo/core", tag = "v1.13.0" }
+# Its sync pass too, for a fleet of 1.13 devices beside this build.
+silentsilo-app-v1_13_0 = { package = "silentsilo-app", git = "https://github.com/silentsilo/core", tag = "v1.13.0" }
+silentsilo-vfs-v1_13_0 = { package = "silentsilo-vfs", git = "https://github.com/silentsilo/core", tag = "v1.13.0" }
 silentsilo-app = { workspace = true }
 # The enclave's derivation names, checked against the vault's.
 silentsilo-fido = { workspace = true, features = ["enclave"] }

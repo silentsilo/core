@@ -140,25 +140,36 @@ pub(crate) fn marker_date_as_written(
         .map(|m| m.revoked_at)
 }
 
-/// The newest marker for `credential_id` that opens with `kek` on any of
-/// `targets`, written as it is to every target that lacks it or holds an
-/// older one. A device that reaches only some copies otherwise never sees a
+/// The date of the newest marker for `credential_id` that opens with `kek`
+/// on any of `targets`; the newest of them proven under `dek` is written as
+/// it is to every target that lacks it or holds an older one. A device that reaches only some copies otherwise never sees a
 /// code turned off or a password removed on a device that reaches others,
 /// and puts its envelope back on every pass. Returns the marker's date.
 pub async fn settle_marker(
     targets: &[&dyn ObjectStore],
     kek: &ContentKek,
+    dek: &MasterDek,
     credential_id: &str,
 ) -> Option<i64> {
     let mut held = Vec::with_capacity(targets.len());
+    // Followed here whether proven or not, as before: a release that writes
+    // no proof turned it off just the same.
+    let mut newest_date: Option<i64> = None;
     let mut newest: Option<(i64, Vec<u8>)> = None;
     for store in targets {
         let date = match marker_bytes(*store, credential_id).await {
             Ok(Some(bytes)) => {
-                if let Some(at) = marker_date(&bytes, kek, credential_id)
-                    && newest.as_ref().is_none_or(|(n, _)| at > *n)
-                {
-                    newest = Some((at, bytes.clone()));
+                if let Some(at) = marker_date(&bytes, kek, credential_id) {
+                    newest_date = Some(newest_date.map_or(at, |n| n.max(at)));
+                    // Only one proven under the current vault key is passed
+                    // on: the content key it is sealed with never rotates,
+                    // and a marker anyone who once held it made would
+                    // otherwise reach every copy.
+                    if marker_proven(&bytes, kek, dek, credential_id)
+                        && newest.as_ref().is_none_or(|(n, _)| at > *n)
+                    {
+                        newest = Some((at, bytes.clone()));
+                    }
                 }
                 // One dated ahead still stands there: a device whose clock
                 // is behind relies on it not to publish again. One that does
@@ -171,13 +182,14 @@ pub async fn settle_marker(
         };
         held.push(date);
     }
-    let (at, bytes) = newest?;
-    for (store, date) in targets.iter().zip(held) {
-        if date.is_none_or(|d| d < at) {
-            let _ = store.put(&marker_key(credential_id), bytes.clone()).await;
+    if let Some((at, bytes)) = newest {
+        for (store, date) in targets.iter().zip(held) {
+            if date.is_none_or(|d| d < at) {
+                let _ = store.put(&marker_key(credential_id), bytes.clone()).await;
+            }
         }
     }
-    Some(at)
+    newest_date
 }
 
 /// The id the recovery code's marker goes under. Not hex, so no key can
@@ -200,6 +212,54 @@ pub fn recovery_off_date(local: Option<i64>) -> i64 {
         .min(now.saturating_add(MARKER_CLOCK_SLACK_SECS / 2))
 }
 
+/// Whether the marker in `bytes` carries a proof made with `dek`.
+pub fn marker_proven(bytes: &[u8], kek: &ContentKek, dek: &MasterDek, credential_id: &str) -> bool {
+    unseal_with_key(bytes, kek.as_bytes())
+        .ok()
+        .and_then(|plain| serde_json::from_slice::<RevocationMarker>(&plain).ok())
+        .is_some_and(|m| m.credential_id == credential_id && m.proven_by(dek))
+}
+
+async fn write_marker(
+    client: &dyn ObjectStore,
+    kek: &ContentKek,
+    dek: Option<&MasterDek>,
+    credential_id: &str,
+    at: i64,
+) -> Result<(), SyncError> {
+    let marker = RevocationMarker {
+        version: MARKER_VERSION,
+        credential_id: credential_id.into(),
+        revoked_at: at,
+        proof: dek.map(|dek| proof_for(dek, credential_id, at).to_hex().to_string()),
+    };
+    let json = serde_json::to_vec(&marker).map_err(|e| SyncError::Vault(e.to_string()))?;
+    let sealed = seal_with_key(&json, kek.as_bytes())?;
+    client.put(&marker_key(credential_id), sealed).await?;
+    Ok(())
+}
+
+/// [`mark_recovery_disabled`] with a proof under the current vault key, so
+/// other devices pass it on to the copies that lack it.
+pub async fn mark_recovery_disabled_by(
+    client: &dyn ObjectStore,
+    kek: &ContentKek,
+    dek: &MasterDek,
+    at: i64,
+) -> Result<(), SyncError> {
+    write_marker(client, kek, Some(dek), RECOVERY_MARKER_ID, at).await
+}
+
+/// [`mark_password_removed`] with a proof, as above.
+pub async fn mark_password_removed_by(
+    client: &dyn ObjectStore,
+    kek: &ContentKek,
+    dek: &MasterDek,
+    at: i64,
+) -> Result<(), SyncError> {
+    write_marker(client, kek, Some(dek), PASSWORD_MARKER_ID, at).await
+}
+
 /// Records that the recovery code was turned off at `at`: every envelope
 /// made at or before then is dead, whichever device still holds one. The
 /// same sealed marker a key's removal leaves, which every earlier client
@@ -209,16 +269,7 @@ pub async fn mark_recovery_disabled(
     kek: &ContentKek,
     at: i64,
 ) -> Result<(), SyncError> {
-    let marker = RevocationMarker {
-        version: MARKER_VERSION,
-        credential_id: RECOVERY_MARKER_ID.into(),
-        revoked_at: at,
-        proof: None,
-    };
-    let json = serde_json::to_vec(&marker).map_err(|e| SyncError::Vault(e.to_string()))?;
-    let sealed = seal_with_key(&json, kek.as_bytes())?;
-    client.put(&marker_key(RECOVERY_MARKER_ID), sealed).await?;
-    Ok(())
+    write_marker(client, kek, None, RECOVERY_MARKER_ID, at).await
 }
 
 /// The id the unlock password's marker goes under. Not hex either, so the
@@ -232,16 +283,7 @@ pub async fn mark_password_removed(
     kek: &ContentKek,
     at: i64,
 ) -> Result<(), SyncError> {
-    let marker = RevocationMarker {
-        version: MARKER_VERSION,
-        credential_id: PASSWORD_MARKER_ID.into(),
-        revoked_at: at,
-        proof: None,
-    };
-    let json = serde_json::to_vec(&marker).map_err(|e| SyncError::Vault(e.to_string()))?;
-    let sealed = seal_with_key(&json, kek.as_bytes())?;
-    client.put(&marker_key(PASSWORD_MARKER_ID), sealed).await?;
-    Ok(())
+    write_marker(client, kek, None, PASSWORD_MARKER_ID, at).await
 }
 
 /// What one reconciliation changed.

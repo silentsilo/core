@@ -1,13 +1,15 @@
 //! A copy's role for every device, and the copies devices have in common
 //! (`silentsilo_sync::destination`).
 //!
-//! The role a device uses for a copy is the stricter of two: the one chosen
-//! on this device, and the one the copy holds for every device, as last read
-//! and remembered here. A copy marked never-delete on any device is
-//! never-delete on all of this release, including one that joined from it.
-//! What is remembered stays until a newer role that checks says otherwise,
-//! so a role that stops checking after a key rotation is written again
-//! under the new key rather than lost.
+//! When deciding what may be deleted, a device uses the stricter of two
+//! roles: the one chosen on this device, and the newest the copy holds for
+//! every device, as last read and remembered here. A copy marked
+//! never-delete is never-delete on every device of this release, including
+//! one that joined from it, until a newer role says ordinary; a device's own
+//! never-delete choice always stands. What is remembered stays until a newer
+//! role that checks says otherwise, so a role that stops checking after a key
+//! rotation is written again under the new key rather than lost. The key
+//! vote and rotations keep to each device's own role.
 
 use silentsilo_crypto::{ContentKek, MasterDek};
 use silentsilo_store::ObjectStore;
@@ -54,9 +56,10 @@ fn stricter(local: TargetRole, never_delete: bool) -> TargetRole {
     }
 }
 
-/// `targets` with each role as this device should use it: never-delete
-/// where this device or the copy itself says so, as last read. For every
-/// decision to delete or rotate outside a sync pass.
+/// `targets` with the role a deletion must respect: never-delete where this
+/// device or the copy itself says so, as last read. For every decision to
+/// delete outside a sync pass; rotations and key changes keep to this
+/// device's own role, as the key vote does.
 pub fn with_roles(
     state: &AppState,
     silo_id: Uuid,
@@ -115,8 +118,9 @@ pub(crate) async fn settle_role(
         Err(_) => return TargetRole::Archive,
     };
     let (adopt, write, never_delete) = match read {
-        // A later release decided; it may keep what this one would delete.
-        CopyRole::Later => return TargetRole::Archive,
+        // A later release decided, or a device whose clock is ahead: it may
+        // keep what this one would delete, and is left as it is.
+        CopyRole::Later | CopyRole::Ahead => return TargetRole::Archive,
         CopyRole::Holds(found) => match &held {
             Some(mine) if mine.set_at > found.set_at => {
                 (None, Some(mine.retagged(dek)), mine.never_delete)
@@ -171,6 +175,29 @@ pub async fn set_role(
         .ok_or_else(|| "That backup destination is not configured here.".to_string())?;
     let store = found.config.open().map_err(|e| e.to_string())?;
     let now = crate::versions::now_secs();
+    // Not from a device whose key moved on: its role would be tagged under a
+    // key the others no longer hold.
+    {
+        let dek = {
+            let sessions = state.sessions.lock().map_err(|e| e.to_string())?;
+            sessions
+                .get(&silo.id)
+                .ok_or_else(|| silentsilo_core::CoreError::VaultLocked.to_string())?
+                .dek
+                .clone()
+        };
+        match silentsilo_sync::kek_envelope_state(&*store, &dek).await {
+            Ok(silentsilo_sync::KekState::Current) | Ok(silentsilo_sync::KekState::Absent) => {}
+            Ok(_) => {
+                return Err(silentsilo_core::coded!(
+                    "err.destination_other_key",
+                    "This destination is under a newer key than this device holds. Sync first."
+                )
+                .into());
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
     let (kek, dek, set_at) = {
         let sessions = state.sessions.lock().map_err(|e| e.to_string())?;
         let session = sessions
@@ -181,9 +208,34 @@ pub async fn set_role(
         (session.kek.clone(), session.dek.clone(), set_at)
     };
     // After whatever the copy holds now, even on a clock that is behind.
+    // Not over a role this build cannot read or date, and not without
+    // reading it: a role written older than the one devices remember would
+    // be written back over by them, and the change undone in silence.
     let set_at = match read_role(&*store, &kek, &dek, now).await {
-        Ok(CopyRole::Holds(found)) => set_at.max(found.set_at.saturating_add(1)),
-        _ => set_at,
+        Ok(CopyRole::Holds(_)) | Ok(CopyRole::None) => {
+            // After a role dated ahead too: written from a clock that is
+            // ahead, it would win once this clock caught up.
+            match silentsilo_sync::destination::role_written_at(&*store, &kek, &dek).await {
+                Ok(Some(written)) => set_at.max(written.saturating_add(1)),
+                Ok(None) => set_at,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(CopyRole::Later) => {
+            return Err(silentsilo_core::coded!(
+                "err.destination_role_newer",
+                "A newer version of SilentSilo set this destination's never-delete setting. Update to change it."
+            )
+            .into());
+        }
+        Ok(CopyRole::Ahead) => {
+            return Err(silentsilo_core::coded!(
+                "err.destination_role_ahead",
+                "A device whose clock is ahead set this destination's never-delete setting. Check the clocks, or try again tomorrow."
+            )
+            .into());
+        }
+        Err(e) => return Err(e.to_string()),
     };
     let role = DestinationRole::new(never_delete, set_at, &dek);
     write_role(&*store, &kek, &role)

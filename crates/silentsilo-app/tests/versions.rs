@@ -834,3 +834,158 @@ async fn a_copy_added_after_the_cache_let_go_gets_the_versions_from_another() {
     }
     assert!(!in_versions(second.path(), blobs[2]), "the current content");
 }
+
+/// The history of `file` as the panel lists it, by content.
+fn history(d: &Device, file: Uuid) -> Vec<Uuid> {
+    list_versions(&d.state, &d.silo, file)
+        .unwrap()
+        .iter()
+        .map(|v| v.blob_id)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_moved_file_keeps_its_history_after_the_trash_is_emptied() {
+    let storage = tempfile::tempdir().unwrap();
+    let (a, file, blobs) = edited_three_times(storage.path()).await;
+    let elsewhere = a.with(|vfs, _| {
+        let root = vfs.root_folder_id().unwrap();
+        vfs.create_folder(root, "Elsewhere").unwrap().id
+    });
+    let moved = a.with(|vfs, _| vfs.move_file(file, elsewhere).unwrap().id);
+    assert_eq!(history(&a, moved), vec![blobs[2], blobs[1], blobs[0]]);
+
+    a.with(|vfs, _| vfs.empty_trash().unwrap());
+    a.pass().await;
+    a.age_graces();
+    a.pass().await;
+    for old in &blobs[..2] {
+        assert!(
+            in_versions(storage.path(), *old),
+            "emptying the trash after a move deleted the history"
+        );
+    }
+    assert_eq!(history(&a, moved), vec![blobs[2], blobs[1], blobs[0]]);
+    assert_eq!(a.saved(moved, blobs[0]).await, b"one");
+    let restored = restore_version(&a.state, &a.host, &a.silo, moved, blobs[0])
+        .await
+        .unwrap();
+    assert_eq!(a.read(restored.id).await, b"one");
+}
+
+#[tokio::test]
+async fn a_file_in_a_moved_folder_keeps_its_history_and_so_does_a_second_move() {
+    let storage = tempfile::tempdir().unwrap();
+    let a = Device::new(Uuid::new_v4(), None, storage.path());
+    let (root, docs, archive) = a.with(|vfs, _| {
+        let root = vfs.root_folder_id().unwrap();
+        (
+            root,
+            vfs.create_folder(root, "Docs").unwrap().id,
+            vfs.create_folder(root, "Archive").unwrap().id,
+        )
+    });
+    let mut blobs = Vec::new();
+    let mut file = Uuid::nil();
+    for text in ["one", "two"] {
+        let made = import_file(
+            &a.state,
+            &a.silo,
+            docs,
+            &mut { text.as_bytes() },
+            "notes.txt",
+            None,
+        )
+        .unwrap();
+        file = made.id;
+        blobs.push(made.blob_id);
+        a.pass().await;
+    }
+    let docs = a.with(|vfs, _| vfs.move_folder(docs, archive).unwrap().id);
+    let in_moved = a.with(|vfs, _| {
+        vfs.list_folder(docs)
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e {
+                silentsilo_core::VaultEntry::File(f) => Some(f.id),
+                _ => None,
+            })
+            .unwrap()
+    });
+    assert_ne!(in_moved, file);
+    assert_eq!(history(&a, in_moved), vec![blobs[1], blobs[0]]);
+    // Edited after the move, then moved again.
+    let (again, third) = {
+        let made = import_file(
+            &a.state,
+            &a.silo,
+            docs,
+            &mut { &b"three"[..] },
+            "notes.txt",
+            None,
+        )
+        .unwrap();
+        (made.id, made.blob_id)
+    };
+    assert_eq!(again, in_moved);
+    let last = a.with(|vfs, _| vfs.move_file(again, root).unwrap().id);
+    assert_eq!(history(&a, last), vec![third, blobs[1], blobs[0]]);
+}
+
+#[tokio::test]
+async fn a_device_whose_history_lacks_a_version_never_deletes_it() {
+    // B joined from a snapshot an older release wrote, which carried no
+    // record of the earlier edits: what it cannot place is not its to delete.
+    let storage = tempfile::tempdir().unwrap();
+    let (a, _file, blobs) = edited_three_times(storage.path()).await;
+    let vault_id = a.state.sessions.lock().unwrap()[&a.silo.id].vault_id;
+    let b = Device::new(vault_id, Some(&a), storage.path());
+    b.pass().await;
+    b.with(|_, conn| {
+        for old in &blobs[..2] {
+            conn.execute(
+                "DELETE FROM content_versions WHERE blob_id = ?1",
+                [old.to_string()],
+            )
+            .unwrap();
+        }
+    });
+    b.pass().await;
+    b.age_graces();
+    b.pass().await;
+    for old in &blobs[..2] {
+        assert!(
+            in_versions(storage.path(), *old),
+            "a device that never heard of a version deleted it"
+        );
+    }
+}
+
+#[tokio::test]
+async fn two_photos_named_alike_are_two_files_not_a_version() {
+    let storage = tempfile::tempdir().unwrap();
+    let a = Device::new(Uuid::new_v4(), None, storage.path());
+    let folder = a.with(|vfs, _| vfs.root_folder_id().unwrap());
+    let first = silentsilo_app::files::import_new_file(
+        &a.state,
+        &a.silo,
+        folder,
+        &mut &b"first"[..],
+        "image.jpg",
+        None,
+    )
+    .unwrap();
+    let second = silentsilo_app::files::import_new_file(
+        &a.state,
+        &a.silo,
+        folder,
+        &mut &b"second"[..],
+        "image.jpg",
+        None,
+    )
+    .unwrap();
+    assert_ne!(first.id, second.id);
+    assert_eq!(second.name, "image (2).jpg");
+    assert_eq!(a.read(first.id).await, b"first");
+    assert_eq!(history(&a, first.id).len(), 1);
+}

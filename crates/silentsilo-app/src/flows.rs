@@ -121,6 +121,18 @@ pub async fn recovery_join_begin(
         .map_err(|e| e.to_string())?
         .map_err(code_refused)?
     };
+    // A never-delete copy keeps the envelope of a code turned off: the code
+    // opening it is not enough, as on an unlock.
+    if let Ok(Some(sealed)) = sync::fetch_content_kek(store).await
+        && let Ok(kek) = silentsilo_vault::unwrap_kek_bytes(&sealed, &dek)
+        && sync::recovery_turned_off_since(&[store], &kek, &dek, envelope.created_at).await
+    {
+        return Err(silentsilo_core::coded!(
+            "err.code_turned_off",
+            "That recovery code was turned off. Use a key, or the code made after it."
+        )
+        .into());
+    }
     let retired = sync::retired_by_rotation(store, &dek).await;
     Ok(RecoveryJoin {
         vault_id: manifest.vault_id,
@@ -829,6 +841,31 @@ pub async fn remove_unlock_password(
         .map_err(|e| e.to_string())
 }
 
+/// [`remove_unlock_password`] leaving a marker proven under `dek`, which
+/// devices that reach other copies pass on to them.
+pub async fn remove_unlock_password_by(
+    root: &Path,
+    kek: &silentsilo_crypto::ContentKek,
+    dek: &silentsilo_crypto::MasterDek,
+    targets: &[(&dyn ObjectStore, bool)],
+    key_usable_here: bool,
+) -> Result<(), String> {
+    if !has_unlock_password(root) {
+        return Ok(());
+    }
+    if !key_usable_here || !key_opens_here(root) {
+        return Err(silentsilo_core::coded!(
+            "err.password_last_way_in",
+            "The password is this silo's only way in besides the recovery code. Add a key first."
+        )
+        .into());
+    }
+    sync::unlock_password::remove_password_by(targets, kek, dek, root)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Replays a fetched join plan into the new session and snapshots it. Heavy
 /// database work: run it on a blocking thread, before the session is shared.
 pub fn join_finish(
@@ -878,6 +915,23 @@ pub fn open_with_recovery(
     expected_vault_id: Uuid,
 ) -> Result<(VaultSession, VaultMeta), String> {
     let dek = unwrap_with_code(envelope, code).map_err(code_refused)?;
+    open_with_recovered_dek(root, dek, expected_vault_id)
+}
+
+/// Unwraps a recovery envelope with the code, off the caller's thread: the
+/// DEK, or the coded refusal (`err.code_wrong`, `err.code_needs_update`).
+pub fn unwrap_recovery(envelope: &RecoveryEnvelope, code: &str) -> Result<MasterDek, String> {
+    unwrap_with_code(envelope, code).map_err(code_refused)
+}
+
+/// Opens a silo on this device with a DEK a recovery code unwrapped, once the
+/// caller has checked the code was not turned off. Disk work: blocking
+/// thread.
+pub fn open_with_recovered_dek(
+    root: PathBuf,
+    dek: MasterDek,
+    expected_vault_id: Uuid,
+) -> Result<(VaultSession, VaultMeta), String> {
     let session = VaultSession::open_with_dek(root, dek).map_err(|e| e.to_string())?;
     if session.vault_id != expected_vault_id {
         return Err(silentsilo_core::coded!(

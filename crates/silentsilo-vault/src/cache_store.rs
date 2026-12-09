@@ -128,6 +128,73 @@ pub fn forget_blob_deliveries(vault_root: &Path, target: Uuid) -> Result<usize, 
     )?)
 }
 
+/// How long a silo that had backup storage is still taken to have it when
+/// its list reads empty: a keyring that answers nothing for a moment must
+/// not read as "no storage, no other device", which deletes what a purge
+/// left before it was sent.
+pub const STORAGE_REMEMBERED_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Notes that a pass found backup storage configured, at `now`.
+pub fn note_storage_seen(vault_root: &Path, now: i64) -> Result<(), VaultError> {
+    let conn = open_cache_db(vault_root)?;
+    conn.execute(
+        "INSERT INTO cache_meta(key, value) VALUES ('storage_seen_at', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![now.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Whether this silo has backup storage, as far as this device can tell:
+/// `listed` (its list now holds a target), or one was seen within
+/// [`STORAGE_REMEMBERED_SECS`]. A cache that cannot be read answers yes,
+/// the direction that deletes nothing.
+pub fn has_storage(vault_root: &Path, listed: bool, now: i64) -> bool {
+    if listed {
+        return true;
+    }
+    let Ok(conn) = open_cache_db(vault_root) else {
+        return true;
+    };
+    let seen: Option<i64> = conn
+        .query_row(
+            "SELECT value FROM cache_meta WHERE key = 'storage_seen_at'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|v| v.parse().ok());
+    seen.is_some_and(|at| now - at < STORAGE_REMEMBERED_SECS)
+}
+
+/// Forgets that `target` holds `blobs`, a listing of it showed them
+/// missing (a lifecycle rule at the provider, `blobs/` deleted by hand):
+/// each is no longer backed up there, so this device keeps its copy and the
+/// next push sends it again.
+pub fn forget_lost_blobs(
+    vault_root: &Path,
+    target: Uuid,
+    blobs: &[Uuid],
+) -> Result<(), VaultError> {
+    if blobs.is_empty() {
+        return Ok(());
+    }
+    let mut conn = open_cache_db(vault_root)?;
+    let tx = conn.transaction()?;
+    for blob in blobs {
+        tx.execute(
+            "DELETE FROM blob_delivery WHERE target = ?1 AND blob_id = ?2",
+            params![target.to_string(), blob.to_string()],
+        )?;
+        tx.execute(
+            "UPDATE blob_cache SET synced = 0 WHERE blob_id = ?1",
+            params![blob.to_string()],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Marks as synced every blob that all `targets` hold, and forgets rows for
 /// targets that are no longer configured. `synced` gates eviction, so it has
 /// to mean every copy has it, not merely one.

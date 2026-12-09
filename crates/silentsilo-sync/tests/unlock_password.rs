@@ -783,7 +783,7 @@ async fn a_removal_reaches_a_device_on_another_copy_through_the_bridge() {
     let (_phone_dir, phone) = silo.other_device();
     save_password_envelope(&phone, &set).unwrap();
     let only_d: [(&dyn ObjectStore, bool); 1] = [(&silo.store, true)];
-    remove_password(&only_d, &silo.kek, &silo.root)
+    silentsilo_sync::unlock_password::remove_password_by(&only_d, &silo.kek, &silo.dek, &silo.root)
         .await
         .unwrap();
 
@@ -807,7 +807,8 @@ async fn a_marker_dated_ahead_is_not_written_over_by_an_older_one() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    silentsilo_sync::mark_password_removed(&silo.store, &silo.kek, now - 600)
+    // Proven, so it would be passed on to E if E held nothing newer.
+    silentsilo_sync::mark_password_removed_by(&silo.store, &silo.kek, &silo.dek, now - 600)
         .await
         .unwrap();
     let ahead = now + 3 * 24 * 3600;
@@ -823,4 +824,62 @@ async fn a_marker_dated_ahead_is_not_written_over_by_an_older_one() {
     let both: [(&dyn ObjectStore, bool); 2] = [(&silo.store, true), (&e, true)];
     settle_password_envelope(&both, &silo.kek, &silo.dek, &silo.root, true).await;
     assert_eq!(std::fs::read(&marker).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_proven_marker_reaches_a_copy_that_holds_an_older_unproven_one() {
+    let silo = Silo::new();
+    let e_dir = tempfile::tempdir().unwrap();
+    let e = FolderStore::new(e_dir.path().to_path_buf());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    silentsilo_sync::mark_password_removed(&e, &silo.kek, now - 3600)
+        .await
+        .unwrap();
+    silentsilo_sync::mark_password_removed_by(&silo.store, &silo.kek, &silo.dek, now - 60)
+        .await
+        .unwrap();
+    let both: [(&dyn ObjectStore, bool); 2] = [(&silo.store, true), (&e, true)];
+    settle_password_envelope(&both, &silo.kek, &silo.dek, &silo.root, true).await;
+    let marker = e_dir.path().join(format!(
+        "{}{PASSWORD_MARKER_ID}.sealed",
+        silentsilo_sync::REVOKED_PREFIX
+    ));
+    assert!(silentsilo_sync::marker_proven(
+        &std::fs::read(marker).unwrap(),
+        &silo.kek,
+        &silo.dek,
+        PASSWORD_MARKER_ID
+    ));
+}
+
+#[tokio::test]
+async fn a_removal_without_a_proof_acts_only_on_the_copy_that_holds_it() {
+    // A 1.12 or 1.13 device removed the password on D only. The bridge on D
+    // and E follows it here, but leaves E's envelope: a phone on E alone
+    // would publish it again on every pass, and the bridge delete it again.
+    let silo = Silo::new();
+    let e_dir = tempfile::tempdir().unwrap();
+    let e = FolderStore::new(e_dir.path().to_path_buf());
+    let set = silo.envelope(100);
+    push_password_envelope(&e, &set).await.unwrap();
+    push_password_envelope(&silo.store, &set).await.unwrap();
+    silentsilo_sync::mark_password_removed(&silo.store, &silo.kek, now() - 60)
+        .await
+        .unwrap();
+    let (_bridge_dir, bridge) = silo.other_device();
+    save_password_envelope(&bridge, &set).unwrap();
+    let both: [(&dyn ObjectStore, bool); 2] = [(&silo.store, true), (&e, true)];
+    let settled = settle_password_envelope(&both, &silo.kek, &silo.dek, &bridge, true).await;
+    assert!(settled.removed_elsewhere);
+    assert!(matches!(silo.stored().await, StoredPassword::Absent));
+    assert!(
+        matches!(
+            fetch_password_envelope(&e).await.unwrap(),
+            StoredPassword::Envelope(_)
+        ),
+        "a removal no device proved was carried to a copy that never had it"
+    );
 }

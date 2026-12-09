@@ -677,7 +677,8 @@ bytes under its name never reach the cache, where they would be opened and
 sent to the copies that lack it, and the next copy is tried. A header of a
 version this build does not know passes. A push that finds the blob on a
 copy at another size than its own sends it again; a size of 0 is a server
-that did not say (WebDAV without Content-Length). A `.part` older than a day is what a
+that did not say. A WebDAV HEAD without Content-Length asks a depth-0
+PROPFIND for the size, so an upload cut short reads as short. A `.part` older than a day is what a
 closed app left behind, and opening the silo deletes it
 (`cache_store::sweep_partial_blobs`). The day is for another process that
 opens the silo while the app is still writing one: AutoFill on a phone.
@@ -702,7 +703,10 @@ client has a stop for a pass to answer; that callback always says carry on,
 and a cancel would be one argument on the call.
 
 The sweep keeps a candidate for 30 days after this device first saw it
-unreferenced (`snapshot::gc_first_seen`). A move records the file again over
+unreferenced (`snapshot::gc_first_seen`). Graces count by the sweep's
+clock (`snapshot::sweep_clock`), the wall clock never earlier than the
+previous sweep of that copy and at most two days past it: a device clock
+that jumps a month ahead would otherwise end every grace at once. A move records the file again over
 the content its device holds, and a device that has not synced for days can
 make one on top of an edit or a purge it has not received: without the grace
 the others had already deleted that content. The same listing puts back
@@ -713,6 +717,23 @@ one asked longest ago first: taken in id order, lost content took the same
 share every day and content that could come back never did. A 1.0.0 device
 sweeps after two sightings and has no row for some content this build keeps
 (below), so beside one the content goes and comes back until it updates.
+
+A never-delete copy is swept the same way and nothing is deleted there: the
+listing puts back what it lost and copies the earlier versions it lacks. No
+grace is counted there either, so a copy set back to ordinary deletes
+nothing at once: what it kept waits the whole grace from then.
+
+Content a file references that the listing does not name is no longer
+counted as delivered there (`forget_lost_blobs`): this device keeps its copy
+out of eviction and the next push sends it. A sweep that used its whole
+share (100 put back, 200 versions copied or deleted) with more waiting runs
+again on the next pass instead of the next day, and what is still missing
+is recorded per copy (`snapshot::copy_missing`) for the app to show the
+copy as behind.
+Content is noted as found nowhere (`blob_absent`) only when every copy was
+reached that pass; the rest is tried in an order that changes every day
+(`restore_order`), so lost content cannot hold the share for good when it
+cannot be noted.
 
 A copy emptied at the provider, or removed and added back at the same place,
 is found by its records: those this device noted as held there and the
@@ -789,8 +810,25 @@ which survives compaction for edited files.
   that wrote it, with the sweeping device's clock. A device whose clock is
   far behind writes versions that look old at once, and one far ahead
   sweeps early; only with a limit set, and only after the grace.
+- A version is deleted from `versions/` only when this device's own
+  `content_versions` names it: a device that joined from a snapshot an
+  older release wrote may lack earlier edits another device still lists.
+- A move records the file again under a new id over the content it held, so
+  the history follows that content back (`versions::lineage`): the file
+  that held a file's first content before it is where it was moved from
+  (nothing else gives two files one blob), worked out from the records and,
+  for a file a snapshot carried without them, from the file rows. The list,
+  the count and the keep set all count the whole line, so a move, or
+  emptying the trash after one, loses no version.
+- A copy that cannot copy in place stages each version beside the silo
+  (`.version-*`, cleared after a day if left), not in the system temp
+  folder, which a version of several GB could fill.
 - A silo with no backup storage keeps every earlier content in this
-  device's cache, since nothing else deletes it there. Once a day the pass
+  device's cache, since nothing else deletes it there. A list that reads
+  empty counts as no storage only a week after a pass last saw one
+  (`cache_store::has_storage`): a keyring that answers nothing for a moment
+  must not read as "no other device", which prunes there and drops what a
+  purge left before it was sent. Once a day the pass
   (`prune_local_versions`, run where it would return early for want of a
   copy) applies the same count and age limit there, with the same grace,
   counted in `version_gc_seen` under the nil target. Only blobs in
@@ -800,6 +838,7 @@ which survives compaction for edited files.
   takes the versions left, copied from the cache by the first sweep.
 - Restoring decrypts the version and seals it again as new content, recorded
   with `ReplaceFileContent` over the current content (`Vfs::replace_content`).
+  A restore that cannot be recorded removes what it sealed.
   Reusing the old blob id would make A→B→A read as an edit on stale content
   on every device, and the old id is bound to the old record's AAD.
 
@@ -830,32 +869,61 @@ that safe, so the app finds it and says so.
   before that copy is removed.
 - **Role.** Never-delete is a property of the copy for every device:
   `destination/role.sealed` (`never_delete`, `set_at`), sealed under the
-  KEK and tagged under the DEK. A device uses the stricter of it and its own
-  setting (`destination::with_roles` for anything outside a pass,
+  KEK and tagged under the DEK. For deleting content (sweep, compaction,
+  versions) a device uses the stricter of it and its own setting (`destination::with_roles` outside a pass,
   `settle_role` in it). A device that joined from a never-delete copy, which
   records it as ordinary, therefore deletes nothing there. What a device
   read is remembered until a newer role that checks says otherwise: a role
   that stops checking after a key rotation is written again under the new
   key, not taken as "ordinary". A copy marked never-delete on a device
   before 1.14 gets the role on that device's first pass. A role in a later
-  version counts only with `later_auth` and reads as never-delete. Roles and
-  marks are written only after the rotation check, so a device on a retired
-  key writes nothing.
+  version counts only with `later_auth`; it and a never-delete role dated
+  more than a day ahead read as never-delete and are never written over
+  (`set_role` refuses). The key vote after a rotation and the rotation
+  itself keep to each device's own role: a shared role there could take
+  every working copy out of the vote and bring a retired copy back. So does
+  removing a dead recovery or password envelope: the shared role keeps
+  content, and a code turned off left on a copy one device keeps never-delete
+  would still open for releases that do not read the marker. Roles
+  and marks are written only after that vote, and only to copies whose
+  content key opens under this device's (`current_key`), so a device on a
+  retired key writes nothing; `set_role` refuses the same way. A role set
+  here is dated after any role on the copy that checks, however far ahead
+  (`role_written_at`), so one written from a clock that is ahead cannot win
+  once the clocks agree. The role lives in the copy, so a copy duplicated
+  by hand at the provider carries it; a seed never does.
 - **Content passed on.** A device whose host relays (the desktop) brings
-  down content other devices wrote this pass that one of its copies lacks
-  and another holds, so the push sends it on in the same pass
-  (`content_written_after`, at most 200 a pass). A phone leaves it to the
+  down content other devices wrote that one of its copies lacks and another
+  holds (`content_arrived_after`: in the order it arrived here, from a
+  cursor kept in `relay_cursor`, at most 200 a pass, the rest on the next
+  one; by arrival, since a device back from weeks offline writes under
+  Lamport stamps below what this one applied; content whose record came
+  before it reached any copy is asked again for up to 10 passes,
+  `relay_waiting`), and sends
+  it on in the next pass, which starts at once: after the records that name
+  it, so no copy holds content with no record. A phone leaves it to the
   daily sweep, which also refills `versions/` from another copy
   (`keep_versions_from`).
 - **Markers passed on.** The markers for a recovery code turned off and a
-  password removed are copied as they are to every copy that lacks them or
-  holds an older one (`key_sync::settle_marker`); one that does not open or
-  is dated ahead is never written over. Before this, a device on another
-  copy never saw them and put its envelope back on every pass.
-- **Reading the recovery code from storage** takes every copy, ordinary
-  ones first (`stored_recovery_envelopes`), and refuses an envelope a
+  password removed carry, from 1.14, a proof under the vault key
+  (`mark_recovery_disabled_by`, `remove_password_by`), and only a proven
+  one is copied, as it is, to every copy that lacks it or holds an older one
+  (`key_sync::settle_marker`). The content key a marker is sealed with never
+  rotates, so an unproven one could come from anyone who once held it, and
+  copying it would reach every copy. One that does not open or is dated
+  ahead is never written over. Before this, a device on another copy never
+  saw them and put its envelope back on every pass. An envelope is deleted
+  only on a copy whose own marker covers it: an unproven marker (from 1.12
+  or 1.13) acts on its own copy, where every device follows it, and a
+  device on another copy alone keeps that copy's envelope rather than
+  publishing it again on every pass after a bridge deleted it.
+- **Reading the recovery code from storage** takes every copy
+  (`stored_recovery_envelopes`, newest first) and refuses an envelope a
   marker on any copy turned off (`recovery_turned_off_since`): a
-  never-delete copy keeps the envelope of a code since turned off.
+  never-delete copy keeps the envelope of a code since turned off. A proven
+  marker counts whatever this clock says; an unproven one within the usual
+  slack. A join with the code (`recovery_join_begin`) checks the same, on
+  the copy it joins from.
 
 ### The inbox
 
@@ -972,6 +1040,9 @@ sealed object, or a new reader of an old kind, comes with that test.
 | `recovery.env`, `keys/recovery.json` | `unwrap_with_code`, `is_authentic` | the wrapped DEK opens only under the code's key; the tag covers it | vault `recovery.rs` `a_security_keys_wrapping_moved_into_the_envelope_opens_nothing` |
 | `versions/policy.sealed` | `read_versions_policy`, `settle_policy` | one per silo; `kind` must be `versions-policy` with unknown fields refused, so other KEK-sealed kinds do not parse; `auth` under the DEK covers every field; one that does not check is no policy (the defaults); a later `version` deletes nothing, only with `later_auth` under the DEK; one that cannot be read deletes nothing on that sweep | sync `versions.rs` `another_object_sealed_under_the_kek_moved_there_is_not_a_policy`, `a_policy_that_does_not_check_is_no_policy`, `the_tag_covers_the_count`, `a_policy_from_a_later_release_is_reported_as_such`; app `versions.rs` `a_policy_from_a_later_release_stops_deletions_and_stays` |
 | `versions/*.sslo` | `fetch_version_to_file`, `keep_versions` (cached copy), `keep_versions_from` (another copy), seed | the blob header must name the id in the key; the version's key from `content_versions` authenticates the content | sync `versions.rs` `another_blob_under_a_versions_name_is_refused`, `a_cached_file_that_is_not_that_blob_is_not_sent`, `a_version_missing_here_is_filled_from_another_copy_only_if_it_is_that_blob` |
+| `destination/role.sealed` | `read_role`, `role_written_at`, `settle_role`, `set_role` | one per copy; `kind` must be `destination-role` with unknown fields refused; `auth` under the DEK covers every field; a later version counts only with `later_auth` | sync `destination.rs` `objects_of_another_kind_moved_under_a_role_or_a_mark_count_for_nothing`, `a_role_under_another_key_or_dated_far_ahead_is_none` |
+| `destination/devices/*.sealed` | `read_presence`, `islands` | `device_id == name`; `kind` must be `device-presence`; `auth` under the DEK | sync `destination.rs` `marks_are_read_back_and_a_mark_under_another_name_is_not`, `objects_of_another_kind_moved_under_a_role_or_a_mark_count_for_nothing` |
+| `keys/revoked/recovery.sealed`, `keys/revoked/unlock-password.sealed` | `settle_marker`, `marker_proven`, `recovery_turned_off_since` | as the row above for other markers; passed on only with a `proof` under the current DEK | sync `recovery_envelope.rs` `a_marker_without_proof_is_not_passed_on`, `unlock_password.rs` `a_proven_marker_reaches_a_copy_that_holds_an_older_unproven_one` |
 | `audit/policy.sealed` | `read_audit_policy`, `settle_audit_policy` | one per silo; other KEK-sealed kinds do not parse and are an error; `auth` under the DEK covers every field | audit `keyring.rs` `a_sealed_object_of_another_kind_is_not_a_policy`, `a_policy_s_tag_checks_under_its_dek_only_and_covers_every_field` |
 | `audit/keys/*.json` (wrapped private key inside) | `read_audit_key`, `AuditKey::unwrap_with`, `read_silo_keys` | `key_id == name`; the private key must give the entry's public key | sync `audit_log.rs` `a_log_key_moved_under_another_keys_name_is_refused`, audit `keyring.rs` `a_private_key_moved_under_another_log_keys_entry_is_refused` |
 | `audit/<device>/<seq>.seg` (HPKE, not `sealed.rs`) | app `audit_read`, `expire_audit_segments`, extract, fixture | header `device` and `seq` == name; records bind the device in their AAD; from version 2 the tag covers the header and records | app `audit.rs` `a_segment_moved_under_another_name_is_not_taken_for_it`, audit `segment.rs` `a_changed_byte_or_a_moved_segment_does_not_check` |
@@ -1204,6 +1275,22 @@ Read this before "fixing" any of it.
   1.0.0. `silentsilo-fixture/tests/refused_by_1_0_0.rs` replays random
   histories into a 1.0.0 database; `mixed_fleet.rs` fails when 1.0.0
   refuses a record this build wrote given only what its author held.
+- **Emptying the trash names what the person was shown**
+  (`Vfs::empty_trash_shown`): what another device trashed while the
+  question was open stays, with everything in it. The old place of a move,
+  which the trash never lists, still goes, as do the contents of a listed
+  folder; a move found from the file rows too (`MOVED_ON`), since a
+  snapshot carries no record for a file never edited.
+- **The same name is a new version or a new file depending on where it
+  comes from.** Adding a file under a name the folder holds records it as
+  that file's next version (`add_file`): saving a document again is the
+  common case and keeps its history. Content arriving under a name it chose
+  itself (a photo just taken, a file another app shared) is a new file under
+  a free name (`files::import_new_file`, `Vfs::free_file_name`), and so is a
+  second file of the same name in one batch on the desktop.
+- **A fill holds one silo** (`AppState::try_hold_silo`): its passes wait,
+  the other silos sync. A key operation, which holds every pass, waits for
+  the fill.
 - **Seeding size-skips only `blobs/`.** Everything else is rewritten in
   place at identical length by rotation, so "same key, same size" would
   skip the one write that matters. Which side is current is decided by the

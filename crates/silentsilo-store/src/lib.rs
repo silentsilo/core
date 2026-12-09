@@ -187,6 +187,13 @@ pub trait ObjectStore: Send + Sync {
         report_whole(path, progress)
     }
 
+    /// Whether [`Self::copy`] copies in place, without the bytes coming to
+    /// this machine. A caller that copies many objects through the default
+    /// stages them itself, somewhere other than the system drive.
+    fn copies_in_place(&self) -> bool {
+        false
+    }
+
     /// Copies an object to another key, replacing whatever is there.
     ///
     /// The default goes through a temporary file on this machine, which works

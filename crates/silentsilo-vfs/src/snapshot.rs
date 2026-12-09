@@ -1414,6 +1414,68 @@ pub fn sweep_now(conn: &Connection, target: Uuid) -> CoreResult<()> {
     Ok(())
 }
 
+/// The most a sweep's clock moves on from the previous sweep of the same
+/// copy. A device clock that jumps a month ahead would otherwise end every
+/// grace at once and delete content a device offline for a few days still
+/// needs; this way the grace takes at least that many days of sweeps.
+pub const SWEEP_CLOCK_STEP_SECS: i64 = 2 * 24 * 60 * 60;
+
+/// The time a sweep of `target` counts graces by: the wall clock, never
+/// earlier than the previous sweep's and at most [`SWEEP_CLOCK_STEP_SECS`]
+/// past it. Stored, so the next sweep starts from it.
+pub fn sweep_clock(conn: &Connection, target: Uuid, now: i64) -> CoreResult<i64> {
+    let key = format!("sweep_clock:{target}");
+    let previous: Option<i64> = conn
+        .query_row(
+            "SELECT value FROM vault_meta WHERE key = ?1",
+            [&key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(db)?
+        .and_then(|v| v.parse().ok());
+    let clock = match previous {
+        Some(at) => now.clamp(at, at.saturating_add(SWEEP_CLOCK_STEP_SECS)),
+        None => now,
+    };
+    conn.execute(
+        "INSERT INTO vault_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, clock.to_string()],
+    )
+    .map_err(db)?;
+    Ok(clock)
+}
+
+fn copy_missing_key(target: Uuid) -> String {
+    format!("copy_missing:{target}")
+}
+
+/// How much content the files reference was missing from `target` at its
+/// last sweep, less what that sweep put back: a copy added after this
+/// device let go of its content, or one the provider emptied, is not
+/// complete while this is above 0, whatever its records say.
+pub fn copy_missing(conn: &Connection, target: Uuid) -> usize {
+    conn.query_row(
+        "SELECT value FROM vault_meta WHERE key = ?1",
+        [copy_missing_key(target)],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|v| v.parse().ok())
+    .unwrap_or(0)
+}
+
+pub fn record_copy_missing(conn: &Connection, target: Uuid, missing: usize) -> CoreResult<()> {
+    conn.execute(
+        "INSERT INTO vault_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![copy_missing_key(target), missing.to_string()],
+    )
+    .map_err(db)?;
+    Ok(())
+}
+
 pub fn record_sweep(conn: &Connection, target: Uuid, now: i64) -> CoreResult<()> {
     conn.execute(
         "INSERT INTO vault_meta(key, value) VALUES (?1, ?2)

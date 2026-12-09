@@ -109,6 +109,11 @@ pub enum CopyRole {
     /// A role of this kind in a later version than this build reads. Read
     /// as never-delete: that release may keep what this one would delete.
     Later,
+    /// A never-delete role that checks, dated further ahead than this clock
+    /// believes: a device whose clock is ahead set it. Read as never-delete
+    /// and left in place; the safe reading of a date that cannot be trusted
+    /// either way. (One saying "ordinary" dated ahead is [`CopyRole::None`].)
+    Ahead,
 }
 
 pub async fn read_role(
@@ -133,10 +138,18 @@ pub async fn read_role(
     if is_later_role(&plain, dek, now) {
         return Ok(CopyRole::Later);
     }
-    Ok(serde_json::from_slice::<DestinationRole>(&plain)
-        .ok()
-        .filter(|role| role.checks(dek, now))
-        .map_or(CopyRole::None, CopyRole::Holds))
+    let Ok(role) = serde_json::from_slice::<DestinationRole>(&plain) else {
+        return Ok(CopyRole::None);
+    };
+    if role.checks(dek, now) {
+        return Ok(CopyRole::Holds(role));
+    }
+    // Everything but the date checks: written by a holder of the key on a
+    // clock that is ahead.
+    if role.never_delete && role.checks(dek, i64::MAX - MAX_AHEAD_SECS) {
+        return Ok(CopyRole::Ahead);
+    }
+    Ok(CopyRole::None)
 }
 
 /// The tag every role past version 1 carries as `later_auth`, over the
@@ -151,7 +164,10 @@ pub fn later_role_auth(version: u64, set_at: i64, dek: &MasterDek) -> String {
     hex::encode(blake3::keyed_hash(&auth_key(dek), &body).as_bytes())
 }
 
-fn is_later_role(plain: &[u8], dek: &MasterDek, now: i64) -> bool {
+/// Whatever the date: a later release's role is left in place and read as
+/// never-delete, so a date this clock disbelieves changes nothing, and
+/// `later_auth` already says a holder of the current DEK wrote it.
+fn is_later_role(plain: &[u8], dek: &MasterDek, _now: i64) -> bool {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(plain) else {
         return false;
     };
@@ -164,8 +180,30 @@ fn is_later_role(plain: &[u8], dek: &MasterDek, now: i64) -> bool {
     };
     v.get("kind").and_then(|k| k.as_str()) == Some(ROLE_KIND)
         && version > u64::from(VERSION)
-        && set_at <= now.saturating_add(MAX_AHEAD_SECS)
         && same(auth, &later_role_auth(version, set_at, dek))
+}
+
+/// The date of the role on this copy that a holder of the current DEK
+/// wrote, however far ahead of this clock: a role set here has to come
+/// after it, or once this clock catches up it reads as the newer one.
+pub async fn role_written_at(
+    store: &dyn ObjectStore,
+    kek: &ContentKek,
+    dek: &MasterDek,
+) -> Result<Option<i64>, SyncError> {
+    match store.head(ROLE_KEY).await? {
+        None => return Ok(None),
+        Some(size) if crate::too_large(size) => return Ok(None),
+        Some(_) => {}
+    }
+    let Some(sealed) = fetch_small(store, ROLE_KEY).await? else {
+        return Ok(None);
+    };
+    Ok(unseal_with_key(&sealed, kek.as_bytes())
+        .ok()
+        .and_then(|plain| serde_json::from_slice::<DestinationRole>(&plain).ok())
+        .filter(|role| role.checks(dek, i64::MAX - MAX_AHEAD_SECS))
+        .map(|role| role.set_at))
 }
 
 pub async fn write_role(
@@ -248,23 +286,21 @@ pub async fn read_presence(
     now: i64,
 ) -> Result<Vec<(Uuid, i64)>, SyncError> {
     let mut found = Vec::new();
-    for entry in store
+    // Names and sizes first, which cost nothing to check: objects that are
+    // no mark do not use up the reads.
+    let named = store
         .list(DEVICES_PREFIX)
         .await?
         .into_iter()
-        .take(PRESENCE_READ_LIMIT)
-    {
-        let Some(named) = entry
-            .key
-            .strip_prefix(DEVICES_PREFIX)
-            .and_then(|k| k.strip_suffix(".sealed"))
-            .and_then(|id| Uuid::parse_str(id).ok())
-        else {
-            continue;
-        };
-        if crate::too_large(entry.size) {
-            continue;
-        }
+        .filter_map(|entry| {
+            let id = entry
+                .key
+                .strip_prefix(DEVICES_PREFIX)
+                .and_then(|k| k.strip_suffix(".sealed"))
+                .and_then(|id| Uuid::parse_str(id).ok())?;
+            (!crate::too_large(entry.size)).then_some((id, entry))
+        });
+    for (named, entry) in named.take(PRESENCE_READ_LIMIT) {
         let Ok(Some(sealed)) = fetch_small(store, &entry.key).await else {
             continue;
         };

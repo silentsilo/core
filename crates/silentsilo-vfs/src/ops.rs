@@ -128,10 +128,15 @@ fn history_of(entry: &serde_json::Value) -> impl Iterator<Item = &serde_json::Va
 /// files one blob, since every upload writes a blob of its own. Such a row
 /// is the old place of a move, not something deleted, so the trash leaves
 /// it out; emptying the trash still removes it. Worked out from the kept
-/// content records, so every device and every arrival order agree.
+/// content records, so every device and every arrival order agree. The
+/// file rows count too: a snapshot carries no records for a file never
+/// edited, so a device that joined from one sees the move only there.
 pub(crate) const MOVED_ON: &str = "SELECT 1 FROM content_versions mv
     WHERE mv.blob_id = fi.blob_id AND mv.file_id != fi.id
-      AND mv.lamport > fi.content_lamport";
+      AND mv.lamport > fi.content_lamport
+    UNION ALL SELECT 1 FROM files mf
+    WHERE mf.blob_id = fi.blob_id AND mf.id != fi.id
+      AND mf.content_lamport > fi.content_lamport";
 
 impl<'a> Vfs<'a> {
     pub fn new(session: &'a VaultSession) -> Self {
@@ -215,6 +220,30 @@ impl<'a> Vfs<'a> {
             )
             .map_err(|_| CoreError::NotFound("root folder".into()))?;
         Uuid::parse_str(&id).map_err(|_| CoreError::Database("invalid root id".into()))
+    }
+
+    /// A name no live entry in `folder_id` has: `name` itself, else
+    /// "stem (2).ext", "(3)" and on. For content that arrives from outside
+    /// with a name of its own choosing (a photo, a file shared from another
+    /// app), which is a new file, never an earlier version of one that
+    /// happens to share the name.
+    pub fn free_file_name(&self, folder_id: Uuid, name: &str) -> CoreResult<String> {
+        let taken: std::collections::HashSet<String> = self
+            .list_folder(folder_id)?
+            .iter()
+            .map(|entry| match entry {
+                VaultEntry::File(f) => crate::names::fold(&f.name),
+                VaultEntry::Folder(f) => crate::names::fold(&f.name),
+            })
+            .collect();
+        if !taken.contains(&crate::names::fold(name)) {
+            return Ok(name.to_string());
+        }
+        let (stem, ext) = crate::oplog::split_extension(name);
+        Ok((2..100_000)
+            .map(|n| format!("{stem} ({n}){ext}"))
+            .find(|probe| !taken.contains(&crate::names::fold(probe)))
+            .unwrap_or_else(|| name.to_string()))
     }
 
     pub fn list_folder(&self, folder_id: Uuid) -> CoreResult<Vec<VaultEntry>> {
@@ -2138,6 +2167,87 @@ impl<'a> Vfs<'a> {
         Ok((removed, self.orphaned_by_purge(blob_ids)?))
     }
 
+    /// [`Self::empty_trash`] for the items the user was shown: what the
+    /// trash lists now that `shown` does not name (another device's trash
+    /// arrived while the user was asked) stays, with everything in it. What
+    /// the trash never lists goes as before: the old place of a move, what a
+    /// listed folder holds.
+    pub fn empty_trash_shown(&self, shown: &[Uuid]) -> CoreResult<(u64, Vec<Uuid>)> {
+        let db = |e: rusqlite::Error| CoreError::Database(e.to_string());
+        let shown: std::collections::HashSet<Uuid> = shown.iter().copied().collect();
+        let mut kept_ids = std::collections::HashSet::new();
+        let mut kept_paths = Vec::new();
+        for item in self.list_trash()? {
+            match item.entry {
+                VaultEntry::File(f) if !shown.contains(&f.id) => {
+                    kept_ids.insert(f.id);
+                }
+                VaultEntry::Folder(f) if !shown.contains(&f.id) => {
+                    kept_ids.insert(f.id);
+                    kept_paths.push(f.path);
+                }
+                _ => {}
+            }
+        }
+        if kept_ids.is_empty() {
+            return self.empty_trash();
+        }
+        let under_kept = |path: &str| {
+            kept_paths
+                .iter()
+                .any(|k| path == k || path.starts_with(&format!("{k}/")))
+        };
+
+        let tx = self.begin()?;
+        self.move_out_of_trashed_folders()?;
+        let files: Vec<(String, String, String)> = self
+            .conn()
+            .prepare(
+                "SELECT f.id, f.blob_id, d.path FROM files f
+                   JOIN folders d ON d.id = f.folder_id
+                  WHERE f.deleted_at IS NOT NULL",
+            )
+            .map_err(db)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(db)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db)?;
+        let (mut file_ids, mut blob_ids) = (Vec::new(), Vec::new());
+        for (id, blob, folder_path) in files {
+            let (Ok(id), Ok(blob)) = (Uuid::parse_str(&id), Uuid::parse_str(&blob)) else {
+                continue;
+            };
+            if kept_ids.contains(&id) || under_kept(&folder_path) {
+                continue;
+            }
+            file_ids.push(id);
+            blob_ids.push(blob);
+        }
+        let folders: Vec<(String, String)> = self
+            .conn()
+            .prepare("SELECT id, path FROM folders WHERE deleted_at IS NOT NULL")
+            .map_err(db)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(db)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db)?;
+        let folder_ids: Vec<Uuid> = folders
+            .into_iter()
+            .filter(|(_, path)| !under_kept(path))
+            .filter_map(|(id, _)| Uuid::parse_str(&id).ok())
+            .filter(|id| !kept_ids.contains(id))
+            .collect();
+        let removed = (file_ids.len() + folder_ids.len()) as u64;
+        if removed == 0 {
+            Self::commit(tx)?;
+            return Ok((0, Vec::new()));
+        }
+        self.emit_purge(folder_ids, file_ids)?;
+        bump_revision(self.conn()).map_err(|e| CoreError::Database(e.to_string()))?;
+        Self::commit(tx)?;
+        Ok((removed, self.orphaned_by_purge(blob_ids)?))
+    }
+
     /// Moves what is live inside a trashed folder to the top of the silo,
     /// deepest first, before the trash is emptied. A purge of a folder that
     /// still holds a row stops a 1.0.0 device for good; moves are records
@@ -3587,6 +3697,98 @@ mod tests {
     }
 
     #[test]
+    fn emptying_the_trash_takes_only_what_was_shown_and_what_it_never_lists() {
+        let vault = Uuid::new_v4();
+        let (_dir, session) = session_for(vault);
+        let vfs = Vfs::new(&session);
+        let root = vfs.root_folder_id().unwrap();
+        let docs = vfs.create_folder(root, "Docs").unwrap();
+        let shown = vfs
+            .add_file(root, "old.txt", Uuid::new_v4(), 1, "aa", None, "")
+            .unwrap();
+        let moved = vfs
+            .add_file(root, "moved.txt", Uuid::new_v4(), 1, "bb", None, "")
+            .unwrap();
+        vfs.move_file(moved.id, docs.id).unwrap();
+        vfs.trash_file(shown.id).unwrap();
+        let listed: Vec<Uuid> = vfs
+            .list_trash()
+            .unwrap()
+            .iter()
+            .map(|i| match &i.entry {
+                VaultEntry::File(f) => f.id,
+                VaultEntry::Folder(f) => f.id,
+            })
+            .collect();
+        assert_eq!(listed, vec![shown.id]);
+        // Arrived from another device while the user was asked.
+        let late_folder = vfs.create_folder(root, "Late").unwrap();
+        let late_file = vfs
+            .add_file(
+                late_folder.id,
+                "inside.txt",
+                Uuid::new_v4(),
+                1,
+                "cc",
+                None,
+                "",
+            )
+            .unwrap();
+        let arrived = vfs
+            .add_file(root, "arrived.txt", Uuid::new_v4(), 1, "dd", None, "")
+            .unwrap();
+        vfs.trash_file(arrived.id).unwrap();
+        vfs.trash_folder(late_folder.id).unwrap();
+
+        let (removed, _) = vfs.empty_trash_shown(&listed).unwrap();
+        assert_eq!(removed, 2, "the shown file and the old place of the move");
+        let left: Vec<Uuid> = vfs
+            .list_trash()
+            .unwrap()
+            .iter()
+            .map(|i| match &i.entry {
+                VaultEntry::File(f) => f.id,
+                VaultEntry::Folder(f) => f.id,
+            })
+            .collect();
+        assert!(left.contains(&arrived.id) && left.contains(&late_folder.id));
+        let held = |id: Uuid| -> bool {
+            vfs.conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM files WHERE id = ?1",
+                    [id.to_string()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+                == 1
+        };
+        assert!(
+            held(late_file.id),
+            "a file in a folder the user was not shown went"
+        );
+        assert!(!held(shown.id));
+    }
+
+    #[test]
+    fn a_free_name_skips_every_name_the_folder_holds() {
+        let vault = Uuid::new_v4();
+        let (_dir, session) = session_for(vault);
+        let vfs = Vfs::new(&session);
+        let root = vfs.root_folder_id().unwrap();
+        assert_eq!(vfs.free_file_name(root, "image.jpg").unwrap(), "image.jpg");
+        vfs.add_file(root, "image.jpg", Uuid::new_v4(), 1, "aa", None, "")
+            .unwrap();
+        vfs.add_file(root, "Image (2).JPG", Uuid::new_v4(), 1, "bb", None, "")
+            .unwrap();
+        vfs.create_folder(root, "image (3).jpg").unwrap();
+        assert_eq!(
+            vfs.free_file_name(root, "image.jpg").unwrap(),
+            "image (4).jpg"
+        );
+        assert_eq!(vfs.free_file_name(root, ".env").unwrap(), ".env");
+    }
+
+    #[test]
     fn a_moved_file_does_not_show_in_the_trash() {
         let vault = Uuid::new_v4();
         let (_dir, session) = session_for(vault);
@@ -3601,6 +3803,67 @@ mod tests {
         assert!(trash_listing(&vfs).is_empty());
         rebuilt(&vfs, vault);
         assert!(trash_listing(&vfs).is_empty(), "the same after a rebuild");
+    }
+
+    /// The derived tables as a device that joined from a snapshot of
+    /// everything so far has them.
+    fn from_snapshot(vfs: &Vfs, vault: Uuid) {
+        // One record past the horizon, which a snapshot leaves in the log.
+        let root = vfs.root_folder_id().unwrap();
+        vfs.create_folder(root, "Later").unwrap();
+        let horizon: i64 = vfs
+            .conn()
+            .query_row("SELECT MAX(lamport) FROM oplog", [], |row| row.get(0))
+            .unwrap();
+        let snapshot = crate::snapshot::capture_at(vfs.conn(), vault, horizon as u64 - 1).unwrap();
+        crate::schema::drop_derived_for_test(vfs.conn()).unwrap();
+        crate::schema::init_schema(vfs.conn(), vault).unwrap();
+        crate::snapshot::restore(vfs.conn(), &snapshot).unwrap();
+    }
+
+    #[test]
+    fn a_moved_file_stays_out_of_the_trash_on_a_device_that_joined_from_a_snapshot() {
+        let vault = Uuid::new_v4();
+        let (_dir, session) = session_for(vault);
+        let vfs = Vfs::new(&session);
+        let root = vfs.root_folder_id().unwrap();
+        let docs = vfs.create_folder(root, "Docs").unwrap();
+        let file = vfs
+            .add_file(root, "a.txt", Uuid::new_v4(), 1, "aa", None, "")
+            .unwrap();
+        vfs.move_file(file.id, docs.id).unwrap();
+        from_snapshot(&vfs, vault);
+        assert!(
+            trash_listing(&vfs).is_empty(),
+            "the place a file was moved from came back as deleted"
+        );
+    }
+
+    #[test]
+    fn a_moved_file_keeps_its_history_on_a_device_that_joined_from_a_snapshot() {
+        let vault = Uuid::new_v4();
+        let (_dir, session) = session_for(vault);
+        let vfs = Vfs::new(&session);
+        let root = vfs.root_folder_id().unwrap();
+        let docs = vfs.create_folder(root, "Docs").unwrap();
+        let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
+        let file = vfs.add_file(root, "a.txt", one, 1, "aa", None, "").unwrap();
+        vfs.add_file(root, "a.txt", two, 1, "bb", None, "").unwrap();
+        let moved = vfs.move_file(file.id, docs.id).unwrap();
+        let history = |vfs: &Vfs| -> Vec<Uuid> {
+            crate::versions::file_versions(vfs.conn(), moved.id)
+                .unwrap()
+                .iter()
+                .map(|v| v.blob_id)
+                .collect()
+        };
+        assert_eq!(history(&vfs), vec![two, one]);
+        from_snapshot(&vfs, vault);
+        assert_eq!(history(&vfs), vec![two, one]);
+        assert_eq!(
+            crate::versions::versions_to_keep(vfs.conn(), 10, None).unwrap(),
+            vec![one]
+        );
     }
 
     #[test]

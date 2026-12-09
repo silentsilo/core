@@ -47,14 +47,27 @@ async fn a_role_under_another_key_or_dated_far_ahead_is_none() {
         read_role(&s, &kek, &dek, NOW).await.unwrap(),
         CopyRole::None
     );
-    // Ahead by more than a day.
-    write_role(
-        &s,
-        &kek,
-        &DestinationRole::new(false, NOW + 2 * 86_400, &dek),
-    )
-    .await
-    .unwrap();
+    // "Ordinary", ahead by more than a day: nothing to go by.
+    let ahead = NOW + 2 * 86_400;
+    write_role(&s, &kek, &DestinationRole::new(false, ahead, &dek))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_role(&s, &kek, &dek, NOW).await.unwrap(),
+        CopyRole::None
+    );
+    // "Never-delete" from a clock that far ahead: taken as never-delete.
+    write_role(&s, &kek, &DestinationRole::new(true, ahead, &dek))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_role(&s, &kek, &dek, NOW).await.unwrap(),
+        CopyRole::Ahead
+    );
+    // And not when someone without the vault key wrote it.
+    write_role(&s, &kek, &DestinationRole::new(true, ahead, &other))
+        .await
+        .unwrap();
     assert_eq!(
         read_role(&s, &kek, &dek, NOW).await.unwrap(),
         CopyRole::None
@@ -91,6 +104,20 @@ async fn a_role_from_a_later_release_reads_as_never_delete() {
 
     let auth = silentsilo_sync::destination::later_role_auth(2, NOW, &dek);
     let sealed = seal_with_key(later(auth).as_bytes(), kek.as_bytes()).unwrap();
+    s.put(ROLE_KEY, sealed).await.unwrap();
+    assert_eq!(
+        read_role(&s, &kek, &dek, NOW).await.unwrap(),
+        CopyRole::Later
+    );
+    // Dated past this clock: still a later release's, still left in place.
+    let far = NOW + 30 * 86_400;
+    let auth = silentsilo_sync::destination::later_role_auth(2, far, &dek);
+    let text = serde_json::json!({
+        "kind": "destination-role", "version": 2, "never_delete": false,
+        "set_at": far, "later_auth": auth
+    })
+    .to_string();
+    let sealed = seal_with_key(text.as_bytes(), kek.as_bytes()).unwrap();
     s.put(ROLE_KEY, sealed).await.unwrap();
     assert_eq!(
         read_role(&s, &kek, &dek, NOW).await.unwrap(),
@@ -162,4 +189,49 @@ async fn a_seed_carries_neither_the_role_nor_the_marks() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn objects_of_another_kind_moved_under_a_role_or_a_mark_count_for_nothing() {
+    let (_d, s) = store();
+    let (kek, dek) = (generate_content_kek(), generate_dek());
+    // A versions policy, a device mark and an activity log policy, all
+    // sealed under the same key, moved under the role's name.
+    let device = Uuid::new_v4();
+    write_presence(&s, &kek, &dek, device, NOW).await.unwrap();
+    let mark = s
+        .get(&format!("destination/devices/{device}.sealed"))
+        .await
+        .unwrap();
+    let policy = silentsilo_sync::versions::VersionsPolicy::new(10, None, NOW, &dek);
+    let policy = seal_with_key(&serde_json::to_vec(&policy).unwrap(), kek.as_bytes()).unwrap();
+    let audit = seal_with_key(
+        br#"{"version":1,"enabled":false,"key_id":"00","retention_days":1,"scope":"silo","changed_at":5}"#,
+        kek.as_bytes(),
+    )
+    .unwrap();
+    for moved in [mark.clone(), policy.clone(), audit.clone()] {
+        s.put(ROLE_KEY, moved).await.unwrap();
+        assert_eq!(
+            read_role(&s, &kek, &dek, NOW).await.unwrap(),
+            CopyRole::None
+        );
+    }
+
+    // And a role or a policy moved under a mark's name is no mark.
+    let (_d2, s2) = store();
+    let role = DestinationRole::new(true, NOW, &dek);
+    let role = seal_with_key(&serde_json::to_vec(&role).unwrap(), kek.as_bytes()).unwrap();
+    let other = Uuid::new_v4();
+    for moved in [role, policy, audit] {
+        s2.put(&format!("destination/devices/{other}.sealed"), moved)
+            .await
+            .unwrap();
+        assert!(
+            read_presence(&s2, &kek, &dek, NOW)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

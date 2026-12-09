@@ -681,3 +681,45 @@ async fn the_password_of_a_password_only_silo_opens_it_today() {
         dek.as_bytes()
     );
 }
+reconciles_keys_past_the_password_marker!(
+    core_1_12_0_reconciles_keys_past_the_password_marker,
+    silentsilo_store_v1_12_0,
+    silentsilo_sync_v1_12_0,
+    silentsilo_vault_v1_12_0,
+    "1.12.0"
+);
+follows_a_removal_whose_marker_carries_a_proof!(
+    core_1_12_0_follows_a_removal_whose_marker_carries_a_proof,
+    silentsilo_store_v1_12_0,
+    silentsilo_sync_v1_12_0,
+    silentsilo_vault_v1_12_0,
+    "1.12.0"
+);
+joins_a_password_only_silo_with_the_code!(
+    core_1_12_0_joins_a_password_only_silo_with_the_code,
+    silentsilo_store_v1_12_0,
+    silentsilo_sync_v1_12_0,
+    silentsilo_vault_v1_12_0,
+    "1.12.0"
+);
+reconciles_keys_past_the_password_marker!(
+    core_1_13_0_reconciles_keys_past_the_password_marker,
+    silentsilo_store_v1_13_0,
+    silentsilo_sync_v1_13_0,
+    silentsilo_vault_v1_13_0,
+    "1.13.0"
+);
+follows_a_removal_whose_marker_carries_a_proof!(
+    core_1_13_0_follows_a_removal_whose_marker_carries_a_proof,
+    silentsilo_store_v1_13_0,
+    silentsilo_sync_v1_13_0,
+    silentsilo_vault_v1_13_0,
+    "1.13.0"
+);
+joins_a_password_only_silo_with_the_code!(
+    core_1_13_0_joins_a_password_only_silo_with_the_code,
+    silentsilo_store_v1_13_0,
+    silentsilo_sync_v1_13_0,
+    silentsilo_vault_v1_13_0,
+    "1.13.0"
+);

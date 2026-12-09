@@ -76,6 +76,9 @@ pub struct AppState {
 #[derive(Default)]
 pub(crate) struct SyncLocks {
     pub(crate) held: bool,
+    /// Silos held off one by one: a fill writes one silo's copy, and the
+    /// others sync meanwhile.
+    pub(crate) held_silos: HashSet<Uuid>,
     pub(crate) running: HashSet<Uuid>,
     /// A key operation is waiting for the running passes to end: no new pass
     /// starts until then. Renewed by every try, so a caller that gives up
@@ -170,7 +173,7 @@ impl AppState {
         let wanted = locks
             .wanted_until
             .is_some_and(|until| Instant::now() < until);
-        if locks.held || wanted || !locks.running.insert(silo) {
+        if locks.held || wanted || locks.held_silos.contains(&silo) || !locks.running.insert(silo) {
             return None;
         }
         Some(PassGuard { state: self, silo })
@@ -179,7 +182,23 @@ impl AppState {
     /// Whether a pass over `silo` is running, or sync is held off.
     pub fn pass_running(&self, silo: Uuid) -> bool {
         let locks = self.locks();
-        locks.held || locks.running.contains(&silo)
+        locks.held || locks.held_silos.contains(&silo) || locks.running.contains(&silo)
+    }
+
+    /// Holds passes over `silo` off, when none runs and nothing else holds
+    /// it; the other silos go on syncing. Released with
+    /// [`Self::release_silo_hold`].
+    pub fn try_hold_silo(&self, silo: Uuid) -> bool {
+        let mut locks = self.locks();
+        if locks.held || locks.running.contains(&silo) || locks.held_silos.contains(&silo) {
+            return false;
+        }
+        locks.held_silos.insert(silo);
+        true
+    }
+
+    pub fn release_silo_hold(&self, silo: Uuid) {
+        self.locks().held_silos.remove(&silo);
     }
 
     /// Whether any pass is running, or sync is held off.
@@ -194,7 +213,7 @@ impl AppState {
     /// the old envelopes back. Released with [`AppState::release_sync_hold`].
     pub fn try_hold_sync(&self) -> bool {
         let mut locks = self.locks();
-        if locks.held || !locks.running.is_empty() {
+        if locks.held || !locks.running.is_empty() || !locks.held_silos.is_empty() {
             // Passes keep starting otherwise, back to back with work left,
             // and the moment none runs may never come.
             if !locks.held {
@@ -807,6 +826,26 @@ pub fn wipe_open_scratch(vault_root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silo_held_for_a_fill_leaves_the_others_syncing() {
+        let state = AppState::default();
+        let (filled, other) = (Uuid::new_v4(), Uuid::new_v4());
+        assert!(state.try_hold_silo(filled));
+        assert!(state.try_start_pass(filled).is_none());
+        assert!(state.pass_running(filled));
+        assert!(state.try_start_pass(other).is_some());
+        // A key operation, which holds everything, waits for the fill.
+        assert!(!state.try_hold_sync());
+        assert!(!state.try_hold_silo(filled));
+        state.release_silo_hold(filled);
+        // The key operation's wait would hold new passes a few seconds more.
+        state.locks().wanted_until = None;
+        assert!(state.try_start_pass(filled).is_some());
+        assert!(state.try_hold_sync());
+        assert!(!state.try_hold_silo(other));
+        state.release_sync_hold();
+    }
 
     fn id(n: u8) -> Uuid {
         Uuid::from_bytes([n; 16])

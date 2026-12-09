@@ -614,3 +614,84 @@ async fn a_version_missing_here_is_filled_from_another_copy_only_if_it_is_that_b
     assert_eq!(outcome.unavailable, vec![forged]);
     assert!(here.blob(good).is_none(), "blobs/ is left alone");
 }
+
+/// A copy with no copy of its own (SFTP, the cloud drives): every version
+/// goes through this device, and records where it was staged.
+struct Staged(FolderStore, std::sync::Mutex<Vec<PathBuf>>);
+
+#[async_trait::async_trait]
+impl silentsilo_store::ObjectStore for Staged {
+    async fn put(&self, key: &str, body: Vec<u8>) -> Result<(), silentsilo_store::StoreError> {
+        self.0.put(key, body).await
+    }
+    async fn put_from_file(
+        &self,
+        key: &str,
+        path: &Path,
+    ) -> Result<(), silentsilo_store::StoreError> {
+        self.1.lock().unwrap().push(path.to_path_buf());
+        self.0.put_from_file(key, path).await
+    }
+    async fn get(&self, key: &str) -> Result<Vec<u8>, silentsilo_store::StoreError> {
+        self.0.get(key).await
+    }
+    async fn get_to_file(
+        &self,
+        key: &str,
+        dest: &Path,
+    ) -> Result<(), silentsilo_store::StoreError> {
+        self.0.get_to_file(key, dest).await
+    }
+    async fn head(&self, key: &str) -> Result<Option<i64>, silentsilo_store::StoreError> {
+        self.0.head(key).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), silentsilo_store::StoreError> {
+        self.0.delete(key).await
+    }
+    async fn list(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<silentsilo_store::StoredObject>, silentsilo_store::StoreError> {
+        self.0.list(prefix).await
+    }
+    fn describe(&self) -> String {
+        self.0.describe()
+    }
+}
+
+#[tokio::test]
+async fn versions_are_staged_beside_the_silo_not_in_the_system_temp() {
+    // A version of several GB staged on the system drive could fill it.
+    let here = Silo::new();
+    let (in_blobs, _) = here.stored_blob(b"in this copy's blobs");
+    let source = Silo::new();
+    let (elsewhere, _) = source.stored_blob(b"only on the other copy");
+    let store = Staged(here.store(), Default::default());
+    let from = source.store();
+    let outcome = keep_versions_from(
+        &store,
+        &[&from],
+        &here.local,
+        &[in_blobs, elsewhere],
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.copied.len(), 2);
+    let staged = store.1.lock().unwrap().clone();
+    assert_eq!(staged.len(), 2);
+    for path in &staged {
+        assert!(
+            path.starts_with(&here.local),
+            "staged at {path:?}, outside the silo folder"
+        );
+    }
+    let left: Vec<_> = std::fs::read_dir(&here.local)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name())
+        .filter(|n| n != "blobs")
+        .collect();
+    assert!(left.is_empty(), "staging left behind: {left:?}");
+}

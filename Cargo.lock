@@ -4049,6 +4049,25 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-app"
+version = "1.13.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.13.0#8d0fea73677c22edee2ad95d704126c878932d9f"
+dependencies = [
+ "hex",
+ "serde",
+ "silentsilo-audit 1.13.0",
+ "silentsilo-core 1.13.0",
+ "silentsilo-crypto 1.13.0",
+ "silentsilo-store 1.13.0",
+ "silentsilo-sync 1.13.0",
+ "silentsilo-vault 1.13.0",
+ "silentsilo-vfs 1.13.0",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "silentsilo-app"
 version = "1.14.0-beta.4"
 dependencies = [
  "async-trait",
@@ -4139,6 +4158,40 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-audit"
+version = "1.12.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.12.0#c5423cd70f2673f9c7250af05dfa4a70b3b0e527"
+dependencies = [
+ "blake3",
+ "hex",
+ "hpke",
+ "libc",
+ "serde",
+ "serde_json",
+ "silentsilo-crypto 1.12.0",
+ "thiserror",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "silentsilo-audit"
+version = "1.13.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.13.0#8d0fea73677c22edee2ad95d704126c878932d9f"
+dependencies = [
+ "blake3",
+ "hex",
+ "hpke",
+ "libc",
+ "serde",
+ "serde_json",
+ "silentsilo-crypto 1.13.0",
+ "thiserror",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "silentsilo-audit"
 version = "1.14.0-beta.4"
 dependencies = [
  "blake3",
@@ -4211,6 +4264,48 @@ dependencies = [
  "sha2 0.10.9",
  "silentsilo-s3 1.11.8",
  "silentsilo-store 1.11.8",
+ "thiserror",
+ "tokio",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "silentsilo-cloud"
+version = "1.12.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.12.0#c5423cd70f2673f9c7250af05dfa4a70b3b0e527"
+dependencies = [
+ "async-trait",
+ "base64",
+ "percent-encoding",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "silentsilo-s3 1.12.0",
+ "silentsilo-store 1.12.0",
+ "thiserror",
+ "tokio",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "silentsilo-cloud"
+version = "1.13.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.13.0#8d0fea73677c22edee2ad95d704126c878932d9f"
+dependencies = [
+ "async-trait",
+ "base64",
+ "percent-encoding",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "silentsilo-s3 1.13.0",
+ "silentsilo-store 1.13.0",
  "thiserror",
  "tokio",
  "url",
@@ -4292,6 +4387,26 @@ dependencies = [
 name = "silentsilo-core"
 version = "1.11.8"
 source = "git+https://github.com/silentsilo/core?tag=v1.11.8#f0c030e9dd7633526d6d132dccf9a9847334697e"
+dependencies = [
+ "serde",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "silentsilo-core"
+version = "1.12.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.12.0#c5423cd70f2673f9c7250af05dfa4a70b3b0e527"
+dependencies = [
+ "serde",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "silentsilo-core"
+version = "1.13.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.13.0#8d0fea73677c22edee2ad95d704126c878932d9f"
 dependencies = [
  "serde",
  "thiserror",
@@ -4415,6 +4530,44 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-crypto"
+version = "1.12.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.12.0#c5423cd70f2673f9c7250af05dfa4a70b3b0e527"
+dependencies = [
+ "aes 0.8.4",
+ "aes-gcm 0.10.3",
+ "blake3",
+ "hex",
+ "hkdf 0.12.4",
+ "p256",
+ "rand 0.9.5",
+ "sha2 0.10.9",
+ "silentsilo-core 1.12.0",
+ "thiserror",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "silentsilo-crypto"
+version = "1.13.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.13.0#8d0fea73677c22edee2ad95d704126c878932d9f"
+dependencies = [
+ "aes 0.8.4",
+ "aes-gcm 0.10.3",
+ "blake3",
+ "hex",
+ "hkdf 0.12.4",
+ "p256",
+ "rand 0.9.5",
+ "sha2 0.10.9",
+ "silentsilo-core 1.13.0",
+ "thiserror",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "silentsilo-crypto"
 version = "1.14.0-beta.4"
 dependencies = [
  "aes 0.8.4",
@@ -4495,6 +4648,7 @@ dependencies = [
  "rusqlite 0.43.0",
  "serde_json",
  "sha2 0.10.9",
+ "silentsilo-app 1.13.0",
  "silentsilo-app 1.14.0-beta.4",
  "silentsilo-app 1.6.1",
  "silentsilo-audit 1.14.0-beta.4",
@@ -4509,22 +4663,29 @@ dependencies = [
  "silentsilo-store 1.10.0",
  "silentsilo-store 1.10.4",
  "silentsilo-store 1.11.8",
+ "silentsilo-store 1.12.0",
+ "silentsilo-store 1.13.0",
  "silentsilo-store 1.14.0-beta.4",
  "silentsilo-store 1.6.1",
  "silentsilo-sync 1.0.0",
  "silentsilo-sync 1.10.0",
  "silentsilo-sync 1.10.4",
  "silentsilo-sync 1.11.8",
+ "silentsilo-sync 1.12.0",
+ "silentsilo-sync 1.13.0",
  "silentsilo-sync 1.14.0-beta.4",
  "silentsilo-sync 1.6.1",
  "silentsilo-vault 1.0.0",
  "silentsilo-vault 1.10.0",
  "silentsilo-vault 1.10.4",
  "silentsilo-vault 1.11.8",
+ "silentsilo-vault 1.12.0",
+ "silentsilo-vault 1.13.0",
  "silentsilo-vault 1.14.0-beta.4",
  "silentsilo-vault 1.6.1",
  "silentsilo-vfs 1.0.0",
  "silentsilo-vfs 1.10.0",
+ "silentsilo-vfs 1.13.0",
  "silentsilo-vfs 1.14.0-beta.4",
  "silentsilo-vfs 1.6.1",
  "tempfile",
@@ -4617,6 +4778,44 @@ dependencies = [
  "rustls",
  "rustls-platform-verifier",
  "silentsilo-core 1.11.8",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "silentsilo-s3"
+version = "1.12.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.12.0#c5423cd70f2673f9c7250af05dfa4a70b3b0e527"
+dependencies = [
+ "aws-credential-types",
+ "aws-sdk-s3",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "hyper-rustls",
+ "hyper-util",
+ "jni",
+ "rustls",
+ "rustls-platform-verifier",
+ "silentsilo-core 1.12.0",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "silentsilo-s3"
+version = "1.13.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.13.0#8d0fea73677c22edee2ad95d704126c878932d9f"
+dependencies = [
+ "aws-credential-types",
+ "aws-sdk-s3",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "hyper-rustls",
+ "hyper-util",
+ "jni",
+ "rustls",
+ "rustls-platform-verifier",
+ "silentsilo-core 1.13.0",
  "thiserror",
  "tokio",
 ]
@@ -4774,6 +4973,52 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-store"
+version = "1.12.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.12.0#c5423cd70f2673f9c7250af05dfa4a70b3b0e527"
+dependencies = [
+ "async-trait",
+ "objc2-foundation",
+ "percent-encoding",
+ "quick-xml",
+ "reqwest",
+ "russh 0.65.4",
+ "russh-sftp",
+ "serde",
+ "silentsilo-core 1.12.0",
+ "silentsilo-s3 1.12.0",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "silentsilo-store"
+version = "1.13.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.13.0#8d0fea73677c22edee2ad95d704126c878932d9f"
+dependencies = [
+ "async-trait",
+ "objc2-foundation",
+ "percent-encoding",
+ "quick-xml",
+ "reqwest",
+ "russh 0.65.4",
+ "russh-sftp",
+ "serde",
+ "silentsilo-core 1.13.0",
+ "silentsilo-s3 1.13.0",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "silentsilo-store"
 version = "1.14.0-beta.4"
 dependencies = [
  "async-trait",
@@ -4894,6 +5139,50 @@ dependencies = [
  "silentsilo-store 1.11.8",
  "silentsilo-vault 1.11.8",
  "silentsilo-vfs 1.11.8",
+ "tempfile",
+ "thiserror",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "silentsilo-sync"
+version = "1.12.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.12.0#c5423cd70f2673f9c7250af05dfa4a70b3b0e527"
+dependencies = [
+ "blake3",
+ "hex",
+ "rusqlite 0.43.0",
+ "serde",
+ "serde_json",
+ "silentsilo-audit 1.12.0",
+ "silentsilo-core 1.12.0",
+ "silentsilo-crypto 1.12.0",
+ "silentsilo-store 1.12.0",
+ "silentsilo-vault 1.12.0",
+ "silentsilo-vfs 1.12.0",
+ "tempfile",
+ "thiserror",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "silentsilo-sync"
+version = "1.13.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.13.0#8d0fea73677c22edee2ad95d704126c878932d9f"
+dependencies = [
+ "blake3",
+ "hex",
+ "rusqlite 0.43.0",
+ "serde",
+ "serde_json",
+ "silentsilo-audit 1.13.0",
+ "silentsilo-core 1.13.0",
+ "silentsilo-crypto 1.13.0",
+ "silentsilo-store 1.13.0",
+ "silentsilo-vault 1.13.0",
+ "silentsilo-vfs 1.13.0",
  "tempfile",
  "thiserror",
  "uuid",
@@ -5064,6 +5353,68 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-vault"
+version = "1.12.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.12.0#c5423cd70f2673f9c7250af05dfa4a70b3b0e527"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "argon2 0.5.3",
+ "blake3",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
+ "hex",
+ "keyring",
+ "libc",
+ "openssl-sys",
+ "rand 0.9.5",
+ "rusqlite 0.43.0",
+ "security-framework-sys",
+ "serde",
+ "serde_json",
+ "silentsilo-cloud 1.12.0",
+ "silentsilo-core 1.12.0",
+ "silentsilo-crypto 1.12.0",
+ "silentsilo-store 1.12.0",
+ "thiserror",
+ "unicode-normalization",
+ "uuid",
+ "windows 0.61.3",
+ "zeroize",
+ "zxcvbn",
+]
+
+[[package]]
+name = "silentsilo-vault"
+version = "1.13.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.13.0#8d0fea73677c22edee2ad95d704126c878932d9f"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "argon2 0.5.3",
+ "blake3",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
+ "hex",
+ "keyring",
+ "libc",
+ "openssl-sys",
+ "rand 0.9.5",
+ "rusqlite 0.43.0",
+ "security-framework-sys",
+ "serde",
+ "serde_json",
+ "silentsilo-cloud 1.13.0",
+ "silentsilo-core 1.13.0",
+ "silentsilo-crypto 1.13.0",
+ "silentsilo-store 1.13.0",
+ "thiserror",
+ "unicode-normalization",
+ "uuid",
+ "windows 0.61.3",
+ "zeroize",
+ "zxcvbn",
+]
+
+[[package]]
+name = "silentsilo-vault"
 version = "1.14.0-beta.4"
 dependencies = [
  "aes-gcm 0.10.3",
@@ -5186,6 +5537,44 @@ dependencies = [
  "silentsilo-core 1.11.8",
  "silentsilo-crypto 1.11.8",
  "silentsilo-vault 1.11.8",
+ "unicode-normalization",
+ "uuid",
+]
+
+[[package]]
+name = "silentsilo-vfs"
+version = "1.12.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.12.0#c5423cd70f2673f9c7250af05dfa4a70b3b0e527"
+dependencies = [
+ "base64",
+ "blake3",
+ "chrono",
+ "mime_guess",
+ "rusqlite 0.43.0",
+ "serde",
+ "serde_json",
+ "silentsilo-core 1.12.0",
+ "silentsilo-crypto 1.12.0",
+ "silentsilo-vault 1.12.0",
+ "unicode-normalization",
+ "uuid",
+]
+
+[[package]]
+name = "silentsilo-vfs"
+version = "1.13.0"
+source = "git+https://github.com/silentsilo/core?tag=v1.13.0#8d0fea73677c22edee2ad95d704126c878932d9f"
+dependencies = [
+ "base64",
+ "blake3",
+ "chrono",
+ "mime_guess",
+ "rusqlite 0.43.0",
+ "serde",
+ "serde_json",
+ "silentsilo-core 1.13.0",
+ "silentsilo-crypto 1.13.0",
+ "silentsilo-vault 1.13.0",
  "unicode-normalization",
  "uuid",
 ]

@@ -60,7 +60,8 @@ which no earlier release lists or seeds. No format version changed.
 - A device whose host relays (`Host::relays_content`) sends content other
   devices wrote on to the copies that lack it in the same pass.
 - `stored_recovery_envelopes` and `recovery_turned_off_since`, for reading
-  the recovery code from every copy without taking one turned off.
+  the recovery code from every copy without taking one turned off; joining
+  with a turned-off code is refused too (`recovery_join_begin`).
 - `save_targets` keeps ordinary copies ahead of never-delete ones: releases
   before desktop 1.9 and phone 1.7 treat the first as the main copy.
 - `silentsilo-fixture/tests/versions_untouched_by_old.rs` covers
@@ -70,13 +71,19 @@ which no earlier release lists or seeds. No format version changed.
 
 - A recovery code turned off and a password removed reached only the copies
   of the device that did it. A device on another copy kept its envelope and
-  put it back on every pass. The marker is now copied to every copy that
-  lacks it; one dated ahead or one that does not open is never written over.
+  put it back on every pass. Their markers now carry a proof under the vault
+  key (`mark_recovery_disabled_by`, `remove_password_by`,
+  `remove_unlock_password_by`), and a proven marker is copied to every copy
+  that lacks it; one dated ahead or one that does not open is never written
+  over.
 - Content no copy has no longer holds back the content that can be put back:
   the daily restore took the first 100 missing in id order, every day.
 - A copy emptied at the provider, or removed and added back at the same
   place, got its records again but its content only from the daily sweep. It
-  now comes back on the next pass.
+  now comes back on the next pass, never-delete copies included, which the
+  sweep now lists to put back what they lost while deleting nothing.
+- Content was noted as found nowhere after a sweep that had not reached
+  every copy.
 
 ### Fixed (audit, December 2026)
 
@@ -101,6 +108,52 @@ which no earlier release lists or seeds. No format version changed.
   for its last key. Since core 1.12.
 - The decrypt temp file is created new, after removing whatever stands at
   its name, so a link planted there is not followed.
+
+### Fixed (third audit, December 2026)
+
+- A moved file lost its earlier versions: the list showed only the current
+  one, and emptying the trash deleted the rest after the grace. The history
+  now follows the content back through every move (`versions::lineage`).
+- A device that joined from a snapshot showed the old place of a moved,
+  never-edited file in the trash.
+- A recovery code turned off or a password removed stayed usable for older
+  releases on a copy one device keeps never-delete: dead envelopes go by each
+  device's own role again. An unproven marker (1.12, 1.13) deletes envelopes
+  only on its own copy, so two devices no longer delete and publish one in
+  turn.
+- Turning never-delete off deleted at once everything the copy had kept; the
+  grace now starts then.
+- A provider that lost `blobs/` and kept the records left content marked as
+  backed up there, and the cache could let go of the only copy.
+- A copy added after the cache let go of content filled at 100 files a day
+  and read as up to date; a sweep with work left now runs again on the next
+  pass (`snapshot::copy_missing` says how much is missing).
+- A list of copies that read empty for a moment counted as a silo without
+  storage, which dropped content a purge left before it was sent.
+- A device clock a month ahead ended every grace at once
+  (`snapshot::sweep_clock`).
+- A device whose history lacked an edit (joined from a snapshot an older
+  release wrote) deleted that version from `versions/`.
+- The relay skipped content written under low Lamport stamps (a device back
+  from offline), anything past 200 in a pass, and content whose record it
+  read before the upload finished.
+- A WebDAV HEAD without Content-Length read as a whole object; the size now
+  comes from a PROPFIND.
+- A failed restore of a version left its sealed content to be uploaded.
+- Versions copied through this device were staged in the system temp folder.
+
+### Added (third audit, December 2026)
+
+- `files::import_new_file` and `Vfs::free_file_name`, for content that
+  arrives under a name of its own (a photo, a shared file): a new file, not a
+  version of one that shares the name.
+- `Vfs::empty_trash_shown`: empties the trash of what the person was shown.
+- `AppState::try_hold_silo`: holds one silo's passes, for a fill.
+- `ObjectStore::copies_in_place`.
+- Core 1.12.0 and 1.13.0 in `versions_untouched_by_old.rs` and
+  `password_on_old_clients.rs`, and `mixed_fleet_v1_13_0.rs`: 1.13 devices
+  beside this build through edits, compaction, a never-delete copy, the
+  relay and a recovery code turned off.
 
 ## [1.13.0] - post-quantum
 

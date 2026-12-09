@@ -506,3 +506,33 @@ async fn a_join_onto_a_key_a_rotation_retired_says_so() {
             .retired_by_rotation()
     );
 }
+
+#[tokio::test]
+async fn a_code_turned_off_does_not_join_from_a_copy_that_kept_its_envelope() {
+    // A never-delete copy keeps the envelope after the code is turned off.
+    let origin = origin().await;
+    let store = FolderStore::new(origin.storage.clone());
+    assert!(recovery_join_begin(&store, &origin.code).await.is_ok());
+    let envelope = silentsilo_sync::fetch_recovery_envelope(&store)
+        .await
+        .unwrap()
+        .unwrap();
+    let dek = silentsilo_vault::unwrap_with_code(&envelope, &origin.code).unwrap();
+    let sealed = silentsilo_sync::fetch_content_kek(&store)
+        .await
+        .unwrap()
+        .unwrap();
+    let kek = silentsilo_vault::unwrap_kek_bytes(&sealed, &dek).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    silentsilo_sync::mark_recovery_disabled_by(&store, &kek, &dek, now)
+        .await
+        .unwrap();
+    let err = recovery_join_begin(&store, &origin.code)
+        .await
+        .err()
+        .expect("joined with a code turned off");
+    assert!(err.ends_with("err.code_turned_off"), "{err}");
+}

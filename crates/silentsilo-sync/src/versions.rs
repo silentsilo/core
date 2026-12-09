@@ -77,18 +77,62 @@ impl KeepOutcome {
 /// Fetches version `id` from the first of `others` holding it, under
 /// `versions/` or `blobs/`, and writes it to `store`. `None` when none has
 /// it whole; a fetched object that is not this blob is never written.
+/// Where a version passing through this device is staged: beside the silo,
+/// on the drive the user keeps it on, never the system temp folder, which a
+/// version of several GB could fill. Removed when dropped.
+fn staging_dir(vault_root: &Path) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(".version-")
+        .tempdir_in(vault_root)
+}
+
+/// Staging a sweep cut short left behind (the app closed mid-copy), a day
+/// on: no sweep runs that long.
+fn clear_old_staging(vault_root: &Path) {
+    let Ok(entries) = std::fs::read_dir(vault_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age.as_secs() > 24 * 60 * 60);
+        if old && entry.file_name().to_string_lossy().starts_with(".version-") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// `from` copied to `to` in `store`: in place where the store can, staged
+/// beside the silo where it cannot.
+async fn copy_within(
+    store: &dyn ObjectStore,
+    vault_root: &Path,
+    from: &str,
+    to: &str,
+) -> Result<(), silentsilo_store::StoreError> {
+    if store.copies_in_place() {
+        return store.copy(from, to).await;
+    }
+    let staging =
+        staging_dir(vault_root).map_err(|e| silentsilo_store::StoreError::Other(e.to_string()))?;
+    let staged = staging.path().join("object");
+    store.get_to_file(from, &staged).await?;
+    store.put_from_file(to, &staged).await
+}
+
 async fn copy_from_others(
     store: &dyn ObjectStore,
     others: &[&dyn ObjectStore],
+    vault_root: &Path,
     id: Uuid,
 ) -> Option<Result<i64, silentsilo_store::StoreError>> {
     if others.is_empty() {
         return None;
     }
-    let staging = tempfile::Builder::new()
-        .prefix("silentsilo-version")
-        .tempdir()
-        .ok()?;
+    let staging = staging_dir(vault_root).ok()?;
     let staged = staging.path().join("object");
     for other in others {
         for key in [version_key(id), blob_key(id)] {
@@ -142,6 +186,7 @@ pub async fn keep_versions_from(
     due: &HashSet<Uuid>,
 ) -> Result<KeepOutcome, SyncError> {
     let mut outcome = KeepOutcome::default();
+    clear_old_staging(vault_root);
     for entry in store.list(VERSIONS_PREFIX).await? {
         if let Some(id) = version_id_from_key(&entry.key) {
             outcome.listed.insert(id, entry.size);
@@ -166,11 +211,10 @@ pub async fn keep_versions_from(
                 .map(|()| size)
         } else {
             match store.head(&blob_key(id)).await {
-                Ok(Some(size)) => store
-                    .copy(&blob_key(id), &version_key(id))
+                Ok(Some(size)) => copy_within(store, vault_root, &blob_key(id), &version_key(id))
                     .await
                     .map(|()| size),
-                Ok(None) => match copy_from_others(store, others, id).await {
+                Ok(None) => match copy_from_others(store, others, vault_root, id).await {
                     Some(result) => result,
                     None => {
                         outcome.unavailable.push(id);

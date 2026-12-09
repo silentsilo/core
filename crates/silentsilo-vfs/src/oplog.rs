@@ -1927,7 +1927,7 @@ pub(crate) fn join_path(parent_path: &str, name: &str) -> String {
 
 /// Splits `report.txt` into `("report", ".txt")` so a conflict suffix lands
 /// before the extension rather than after it.
-fn split_extension(name: &str) -> (&str, &str) {
+pub(crate) fn split_extension(name: &str) -> (&str, &str) {
     match name.rfind('.') {
         // A leading dot is the whole name (`.gitignore`), not an extension.
         Some(index) if index > 0 => name.split_at(index),

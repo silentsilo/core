@@ -35,11 +35,12 @@ pub mod workdir;
 
 pub use cache_store::{
     CacheUsage, DEFAULT_CACHE_LIMIT_BYTES, cache_usage, clear_blob_absent,
-    drop_delivered_unreferenced, enforce_cache_limit, forget_blob_deliveries,
-    get_cache_limit_bytes, keep_full_copy, list_absent_blob_ids, list_local_blob_ids,
-    list_undelivered_blob_ids, list_unsynced_blob_ids, record_blob_absent, record_blob_delivered,
-    record_blob_present, release_purged_blob, remove_blob_from_cache, set_cache_limit_bytes,
-    set_keep_full_copy, settle_blob_delivery, settle_blob_delivery_among, touch_blob_access,
+    drop_delivered_unreferenced, enforce_cache_limit, forget_blob_deliveries, forget_lost_blobs,
+    get_cache_limit_bytes, has_storage, keep_full_copy, list_absent_blob_ids, list_local_blob_ids,
+    list_undelivered_blob_ids, list_unsynced_blob_ids, note_storage_seen, record_blob_absent,
+    record_blob_delivered, record_blob_present, release_purged_blob, remove_blob_from_cache,
+    set_cache_limit_bytes, set_keep_full_copy, settle_blob_delivery, settle_blob_delivery_among,
+    touch_blob_access,
 };
 pub use cloud_token::{
     CloudSignIn, adopt_cloud_sign_in, cancel_cloud_sign_in, cloud_sign_in, cloud_sign_in_account,
