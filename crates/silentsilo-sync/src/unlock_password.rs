@@ -252,6 +252,10 @@ pub async fn settle_password_envelope(
         local = None;
     }
 
+    // Passed on to the copies that lack it first, so a device that reaches
+    // only those follows the removal too.
+    let stores: Vec<&dyn ObjectStore> = targets.iter().map(|(store, _)| *store).collect();
+    crate::key_sync::settle_marker(&stores, kek, PASSWORD_MARKER_ID).await;
     let mut removed_at: Option<i64> = None;
     for (store, _) in targets {
         if let Ok(Some(at)) = password_removed_at(*store, kek).await {

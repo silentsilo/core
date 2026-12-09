@@ -12,6 +12,7 @@
 
 pub mod audit_admin;
 pub mod audit_read;
+pub mod destination;
 pub mod files;
 pub mod flows;
 mod host;

@@ -11,8 +11,8 @@ release notes should say.
 
 ## [Unreleased]
 
-Two new objects at the root of a copy, under `versions/`, which no earlier
-release lists. No format version changed.
+New objects at the root of a copy, under `versions/` and `destination/`,
+which no earlier release lists or seeds. No format version changed.
 
 ### Added
 
@@ -45,6 +45,38 @@ release lists. No format version changed.
   `versions/` and leave it byte for byte.
 - Activity log codes 39 (an earlier version of a file restored) and 72
   (kept file versions changed).
+- A copy's never-delete role for every device, in `destination/role.sealed`
+  (`silentsilo_sync::destination`, `silentsilo_app::destination`): a device
+  uses the stricter of it and its own setting, so one that joined from a
+  never-delete copy deletes nothing there. A role that stops checking after
+  a key rotation is written again from what the device remembered. A copy
+  marked never-delete before this release gets the role on the first pass.
+  `with_roles` and `targets_with_roles` give the role to use outside a pass;
+  `set_role` changes it.
+- Device marks in `destination/devices/<device id>.sealed`, written once a
+  day by each device on each copy it uses, and `islands`, which says when
+  devices share no copy with all the others, or would after a copy is
+  removed.
+- A device whose host relays (`Host::relays_content`) sends content other
+  devices wrote on to the copies that lack it in the same pass.
+- `stored_recovery_envelopes` and `recovery_turned_off_since`, for reading
+  the recovery code from every copy without taking one turned off.
+- `save_targets` keeps ordinary copies ahead of never-delete ones: releases
+  before desktop 1.9 and phone 1.7 treat the first as the main copy.
+- `silentsilo-fixture/tests/versions_untouched_by_old.rs` covers
+  `destination/` too.
+
+### Fixed
+
+- A recovery code turned off and a password removed reached only the copies
+  of the device that did it. A device on another copy kept its envelope and
+  put it back on every pass. The marker is now copied to every copy that
+  lacks it; one dated ahead or one that does not open is never written over.
+- Content no copy has no longer holds back the content that can be put back:
+  the daily restore took the first 100 missing in id order, every day.
+- A copy emptied at the provider, or removed and added back at the same
+  place, got its records again but its content only from the daily sweep. It
+  now comes back on the next pass.
 
 ### Fixed (audit, December 2026)
 

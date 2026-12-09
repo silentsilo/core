@@ -771,3 +771,56 @@ async fn a_password_set_elsewhere_on_a_silo_without_one_here_is_said_as_first() 
     let settled = silo.settle().await;
     assert!(settled.adopted && !settled.first);
 }
+
+#[tokio::test]
+async fn a_removal_reaches_a_device_on_another_copy_through_the_bridge() {
+    // The bridge holds D (`silo.store`) and E; the phone only E.
+    let silo = Silo::new();
+    let e_dir = tempfile::tempdir().unwrap();
+    let e = FolderStore::new(e_dir.path().to_path_buf());
+    let set = silo.envelope(100);
+    push_password_envelope(&e, &set).await.unwrap();
+    let (_phone_dir, phone) = silo.other_device();
+    save_password_envelope(&phone, &set).unwrap();
+    let only_d: [(&dyn ObjectStore, bool); 1] = [(&silo.store, true)];
+    remove_password(&only_d, &silo.kek, &silo.root)
+        .await
+        .unwrap();
+
+    let (_bridge_dir, bridge) = silo.other_device();
+    let both: [(&dyn ObjectStore, bool); 2] = [(&silo.store, true), (&e, true)];
+    settle_password_envelope(&both, &silo.kek, &silo.dek, &bridge, true).await;
+
+    let only_e: [(&dyn ObjectStore, bool); 1] = [(&e, true)];
+    let settled = settle_password_envelope(&only_e, &silo.kek, &silo.dek, &phone, true).await;
+    assert!(settled.removed_elsewhere, "the phone did not hear");
+    assert!(settled.envelope.is_none());
+    assert!(!has_unlock_password(&phone));
+}
+
+#[tokio::test]
+async fn a_marker_dated_ahead_is_not_written_over_by_an_older_one() {
+    let silo = Silo::new();
+    let e_dir = tempfile::tempdir().unwrap();
+    let e = FolderStore::new(e_dir.path().to_path_buf());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    silentsilo_sync::mark_password_removed(&silo.store, &silo.kek, now - 600)
+        .await
+        .unwrap();
+    let ahead = now + 3 * 24 * 3600;
+    silentsilo_sync::mark_password_removed(&e, &silo.kek, ahead)
+        .await
+        .unwrap();
+    let marker = e_dir.path().join(format!(
+        "{}{PASSWORD_MARKER_ID}.sealed",
+        silentsilo_sync::REVOKED_PREFIX
+    ));
+    let before = std::fs::read(&marker).unwrap();
+
+    let both: [(&dyn ObjectStore, bool); 2] = [(&silo.store, true), (&e, true)];
+    settle_password_envelope(&both, &silo.kek, &silo.dek, &silo.root, true).await;
+    assert_eq!(std::fs::read(&marker).unwrap(), before);
+}

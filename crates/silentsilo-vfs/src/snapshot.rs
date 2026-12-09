@@ -1404,6 +1404,16 @@ pub fn forget_unopened_except(conn: &Connection, still: &[&str]) -> CoreResult<(
     Ok(())
 }
 
+/// Makes `target`'s daily sweep due on the next pass.
+pub fn sweep_now(conn: &Connection, target: Uuid) -> CoreResult<()> {
+    conn.execute(
+        "DELETE FROM vault_meta WHERE key = ?1",
+        [sweep_at_key(target)],
+    )
+    .map_err(db)?;
+    Ok(())
+}
+
 pub fn record_sweep(conn: &Connection, target: Uuid, now: i64) -> CoreResult<()> {
     conn.execute(
         "INSERT INTO vault_meta(key, value) VALUES (?1, ?2)

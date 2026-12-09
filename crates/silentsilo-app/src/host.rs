@@ -28,4 +28,11 @@ pub trait Host: Send + Sync {
     /// Every place a silo backs up to, as this client stored them. The
     /// desktop reads the OS keyring; a phone keeps its own store.
     fn targets(&self, silo_id: Uuid) -> Vec<BackupTarget>;
+
+    /// Whether this client brings content another device wrote down from one
+    /// copy and sends it on to the others in the same pass. A desktop does;
+    /// a phone, on mobile data, leaves it to the daily sweep.
+    fn relays_content(&self) -> bool {
+        false
+    }
 }

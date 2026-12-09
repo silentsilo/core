@@ -3,7 +3,8 @@
 //! does to storage: a listing check, compaction (`prune_ops_below`), the blob
 //! sweep twice (it deletes only what the previous sweep named) and a seed of
 //! a new copy. `versions/` comes out byte for byte, including the copies of blobs
-//! the sweep deleted from `blobs/`, and a seed does not carry it.
+//! the sweep deleted from `blobs/`, and a seed does not carry it. The same
+//! holds for `destination/` (a copy's role and the devices' marks, core 1.14).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,11 @@ async fn rich_with_versions() -> (tempfile::TempDir, PathBuf, Vec<(String, Vec<u
     }
     assert!(!versions.is_empty(), "the rich fixture has no content");
     versions.push(("versions/policy.sealed".to_string(), vec![7; 64]));
+    versions.push(("destination/role.sealed".to_string(), vec![8; 64]));
+    versions.push((
+        format!("destination/devices/{}.sealed", Uuid::from_u128(1)),
+        vec![9; 64],
+    ));
     for (key, bytes) in &versions {
         let path = storage.join(key);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -54,9 +60,16 @@ fn assert_versions_intact(storage: &Path, versions: &[(String, Vec<u8>)], who: &
     let count = std::fs::read_dir(storage.join("versions")).unwrap().count();
     assert_eq!(
         count,
-        versions.len(),
+        versions
+            .iter()
+            .filter(|(key, _)| key.starts_with("versions/"))
+            .count(),
         "{who} added or removed objects in versions/"
     );
+    let marks = std::fs::read_dir(storage.join("destination/devices"))
+        .unwrap()
+        .count();
+    assert_eq!(marks, 1, "{who} added or removed objects in destination/");
 }
 
 macro_rules! leaves_versions_alone {
@@ -103,7 +116,8 @@ macro_rules! leaves_versions_alone {
                 report
                     .damaged
                     .iter()
-                    .all(|(key, _)| !key.starts_with("versions/")),
+                    .all(|(key, _)| !key.starts_with("versions/")
+                        && !key.starts_with("destination/")),
                 "{}: {:?}",
                 $label,
                 report.damaged
@@ -136,6 +150,11 @@ macro_rules! leaves_versions_alone {
             assert!(
                 !copy.path().join("versions").exists(),
                 "{}: seeded versions/",
+                $label
+            );
+            assert!(
+                !copy.path().join("destination").exists(),
+                "{}: seeded destination/",
                 $label
             );
             assert_versions_intact(&storage, &versions, concat!($label, " seed"));

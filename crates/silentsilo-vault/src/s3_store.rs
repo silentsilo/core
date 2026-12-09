@@ -382,7 +382,16 @@ pub fn save_targets(silo_id: Uuid, targets: &[BackupTarget]) -> Result<(), Vault
         .map(|t| t.config.target_id())
         .collect();
 
-    let mut all: Vec<Stored> = targets.iter().cloned().map(Stored::Known).collect();
+    // Ordinary copies first, otherwise in the order given. Releases before
+    // 1.9 treat the first as the main one: one that is never-delete there
+    // was changed as if ordinary, and the single slot keeps no role.
+    let mut all: Vec<Stored> = targets
+        .iter()
+        .filter(|t| t.role == TargetRole::Working)
+        .chain(targets.iter().filter(|t| t.role != TargetRole::Working))
+        .cloned()
+        .map(Stored::Known)
+        .collect();
     for (place, value) in unknown_with_places(silo_id)? {
         let at = place.min(all.len());
         all.insert(at, Stored::Unknown(value));
@@ -747,6 +756,32 @@ mod target_list_tests {
             recovered[1].config.target_id(),
             folder("E:/Offsite").target_id()
         );
+    }
+
+    #[test]
+    fn a_never_delete_copy_is_never_saved_first() {
+        let scratch = Scratch::new();
+        let archive = BackupTarget {
+            config: folder("D:/Archive"),
+            label: "Archive".into(),
+            role: TargetRole::Archive,
+        };
+        let disk = BackupTarget {
+            config: folder("E:/Disk"),
+            label: "Disk".into(),
+            role: TargetRole::Working,
+        };
+        let nas = BackupTarget {
+            config: folder("F:/Nas"),
+            label: "Nas".into(),
+            role: TargetRole::Working,
+        };
+        save_targets(scratch.id(), &[archive, disk, nas]).unwrap();
+        let labels: Vec<String> = load_targets(scratch.id())
+            .into_iter()
+            .map(|t| t.label)
+            .collect();
+        assert_eq!(labels, ["Disk", "Nas", "Archive"]);
     }
 
     #[test]

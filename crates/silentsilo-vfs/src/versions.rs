@@ -20,6 +20,42 @@ pub const VERSIONS_KEPT: usize = 10;
 /// The counts a silo may choose from.
 pub const VERSIONS_KEPT_CHOICES: [usize; 5] = [3, 5, 10, 20, 50];
 
+/// Content other devices wrote after `lamport`, newest first, at most
+/// `limit`: what a device that bridges copies sends on in the same pass.
+pub fn content_written_after(
+    conn: &Connection,
+    lamport: u64,
+    not_by: Uuid,
+    limit: usize,
+) -> CoreResult<Vec<Uuid>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT blob_id FROM content_versions
+              WHERE lamport > ?1 AND device_id != ?2
+              ORDER BY lamport DESC LIMIT ?3",
+        )
+        .map_err(db)?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![
+                lamport.min(i64::MAX as u64) as i64,
+                not_by.to_string(),
+                limit as i64
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(db)?;
+    let mut out = Vec::new();
+    for row in rows {
+        if let Ok(id) = Uuid::parse_str(&row.map_err(db)?)
+            && !out.contains(&id)
+        {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
 /// One version of a file, as the history panel shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileVersion {

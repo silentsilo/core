@@ -140,6 +140,46 @@ pub(crate) fn marker_date_as_written(
         .map(|m| m.revoked_at)
 }
 
+/// The newest marker for `credential_id` that opens with `kek` on any of
+/// `targets`, written as it is to every target that lacks it or holds an
+/// older one. A device that reaches only some copies otherwise never sees a
+/// code turned off or a password removed on a device that reaches others,
+/// and puts its envelope back on every pass. Returns the marker's date.
+pub async fn settle_marker(
+    targets: &[&dyn ObjectStore],
+    kek: &ContentKek,
+    credential_id: &str,
+) -> Option<i64> {
+    let mut held = Vec::with_capacity(targets.len());
+    let mut newest: Option<(i64, Vec<u8>)> = None;
+    for store in targets {
+        let date = match marker_bytes(*store, credential_id).await {
+            Ok(Some(bytes)) => {
+                if let Some(at) = marker_date(&bytes, kek, credential_id)
+                    && newest.as_ref().is_none_or(|(n, _)| at > *n)
+                {
+                    newest = Some((at, bytes.clone()));
+                }
+                // One dated ahead still stands there: a device whose clock
+                // is behind relies on it not to publish again. One that does
+                // not open is left alone too.
+                Some(marker_date_as_written(&bytes, kek, credential_id).unwrap_or(i64::MAX))
+            }
+            Ok(None) => None,
+            // Not read: not written over either.
+            Err(_) => Some(i64::MAX),
+        };
+        held.push(date);
+    }
+    let (at, bytes) = newest?;
+    for (store, date) in targets.iter().zip(held) {
+        if date.is_none_or(|d| d < at) {
+            let _ = store.put(&marker_key(credential_id), bytes.clone()).await;
+        }
+    }
+    Some(at)
+}
+
 /// The id the recovery code's marker goes under. Not hex, so no key can
 /// ever have it, and the key reconciliation already ignores it.
 pub const RECOVERY_MARKER_ID: &str = "recovery";

@@ -707,9 +707,20 @@ the content its device holds, and a device that has not synced for days can
 make one on top of an edit or a purge it has not received: without the grace
 the others had already deleted that content. The same listing puts back
 content a row here points at and the target lacks, from the local cache or
-another copy (`sync::restore_missing_blobs`). A 1.0.0 device sweeps after
-two sightings and has no row for some content this build keeps (below), so
-beside one the content goes and comes back until it updates.
+another copy (`sync::restore_missing_blobs`), at most 100 a sweep. Content
+no copy had on an earlier sweep (`blob_absent`) goes after the rest, the
+one asked longest ago first: taken in id order, lost content took the same
+share every day and content that could come back never did. A 1.0.0 device
+sweeps after two sightings and has no row for some content this build keeps
+(below), so beside one the content goes and comes back until it updates.
+
+A copy emptied at the provider, or removed and added back at the same place,
+is found by its records: those this device noted as held there and the
+listing no longer names (`delivered_but_unlisted`). They are sent again on
+the next pass, and with them this device forgets which content it held
+there (`forget_blob_deliveries`) and makes the copy's sweep due
+(`snapshot::sweep_now`), so content comes back on the next pass rather than
+the next day.
 
 ### Earlier versions
 
@@ -796,6 +807,55 @@ Why the root, and not `blobs/kept/`: every backend in every release lists
 `blobs/` recursively, so an older release would have shown kept versions as
 leftover files in its check, and a folder there that a server refused to
 list would have failed its whole pass. No release lists the root.
+
+### Destinations: the copies a silo writes to
+
+Each device keeps its own list of copies, and every one of them takes
+everything that device writes and relays: records from any device go to
+every copy of a device that holds them (`pending_ops_for`). Devices with
+different lists stay consistent only while **one copy is common to all of
+them**. Without one, a device bridging two islands carries everything
+between them, and with the bridge off for longer than the compaction margin
+an island can compact over records it never saw. Nothing in a copy can make
+that safe, so the app finds it and says so.
+
+- **Marks.** Once a day each device writes `destination/devices/<device
+  id>.sealed` to each copy it writes to and reads the others' there
+  (`destination::mark_presence`, remembered locally per copy). A mark is
+  never copied by a seed or a relay, so it means the device uses the copy.
+  `destination::islands` asks whether one copy of this device holds a fresh
+  mark (30 days) of every device seen on any of them; a device that left no
+  mark (an older release) does not count, so the answer can miss an island
+  but never makes one up. The same question without one copy is asked
+  before that copy is removed.
+- **Role.** Never-delete is a property of the copy for every device:
+  `destination/role.sealed` (`never_delete`, `set_at`), sealed under the
+  KEK and tagged under the DEK. A device uses the stricter of it and its own
+  setting (`destination::with_roles` for anything outside a pass,
+  `settle_role` in it). A device that joined from a never-delete copy, which
+  records it as ordinary, therefore deletes nothing there. What a device
+  read is remembered until a newer role that checks says otherwise: a role
+  that stops checking after a key rotation is written again under the new
+  key, not taken as "ordinary". A copy marked never-delete on a device
+  before 1.14 gets the role on that device's first pass. A role in a later
+  version counts only with `later_auth` and reads as never-delete. Roles and
+  marks are written only after the rotation check, so a device on a retired
+  key writes nothing.
+- **Content passed on.** A device whose host relays (the desktop) brings
+  down content other devices wrote this pass that one of its copies lacks
+  and another holds, so the push sends it on in the same pass
+  (`content_written_after`, at most 200 a pass). A phone leaves it to the
+  daily sweep, which also refills `versions/` from another copy
+  (`keep_versions_from`).
+- **Markers passed on.** The markers for a recovery code turned off and a
+  password removed are copied as they are to every copy that lacks them or
+  holds an older one (`key_sync::settle_marker`); one that does not open or
+  is dated ahead is never written over. Before this, a device on another
+  copy never saw them and put its envelope back on every pass.
+- **Reading the recovery code from storage** takes every copy, ordinary
+  ones first (`stored_recovery_envelopes`), and refuses an envelope a
+  marker on any copy turned off (`recovery_turned_off_since`): a
+  never-delete copy keeps the envelope of a code since turned off.
 
 ### The inbox
 

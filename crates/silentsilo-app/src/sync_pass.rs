@@ -853,7 +853,8 @@ pub async fn run_sync_pass(
     host: &dyn Host,
     silo: &SiloEntry,
 ) -> Result<SyncReport, String> {
-    let configured = host.targets(silo.id);
+    // Never-delete where this device or the copy itself says so.
+    let configured = crate::destination::targets_with_roles(state, host, silo.id);
     if configured.is_empty() {
         prune_local_versions(state, silo, unix_now());
         return Ok(SyncReport {
@@ -1128,7 +1129,14 @@ async fn pass(
     // always look rotated: counting them sent that device to rejoin in a
     // loop, and letting them decide while the working copy was unplugged
     // did the same.
-    let has_working = configured.iter().any(|t| t.role.allows_delete());
+    let has_working = configured.iter().any(|t| {
+        let id = t.config.target_id();
+        targets
+            .iter()
+            .find(|open| open.id == id)
+            .map_or(t.role, |open| open.role)
+            .allows_delete()
+    });
     let mut working = Vec::new();
     let mut archive_states = Vec::new();
     // Copies left out of this pass, and what each one's status says.
@@ -1303,6 +1311,35 @@ async fn pass(
         .copied()
         .filter(|id| !retired_ids.contains(id))
         .collect();
+
+    // Each copy's role as it says now, before anything could delete there,
+    // and once a day this device's mark on it. Only here: a device whose
+    // key moved on has gone to rejoin above, and writes nothing.
+    for target in &mut targets {
+        target.role = crate::destination::settle_role(
+            state,
+            host,
+            silo.id,
+            target.id,
+            &target.label,
+            &*target.store,
+            target.role,
+            (&kek, &dek),
+            true,
+            now,
+        )
+        .await;
+        crate::destination::mark_presence(
+            state,
+            silo.id,
+            target.id,
+            &*target.store,
+            (&kek, &dek),
+            true,
+            now,
+        )
+        .await;
+    }
 
     // Other devices' keys in, and this device's revocations out as markers,
     // before the push publishes anything: publishing first would put back a
@@ -1898,6 +1935,10 @@ async fn pass(
         for (target, lost) in &lost_on {
             silentsilo_vfs::forget_delivered(&session.conn, *target, lost)
                 .map_err(|e| e.to_string())?;
+            // Its content went with them: asked for again on the next push,
+            // and what this device no longer holds comes back from the sweep.
+            let _ = silentsilo_vault::forget_blob_deliveries(&root, *target);
+            let _ = silentsilo_vfs::snapshot::sweep_now(&session.conn, *target);
         }
         for target in &targets {
             if pushed_to.contains(&target.id) {
@@ -1914,6 +1955,54 @@ async fn pass(
     };
     for hole in &chain_holes {
         host.warn("sync", hole);
+    }
+
+    // ── Content passed on ──────────────────────────────────────────
+    //
+    // Content another device wrote, missing from one of this device's copies
+    // and on another, comes down here so the push below sends it on. Without
+    // it a phone on one copy waited for the daily sweep to see a file another
+    // phone added on a different one.
+    if host.relays_content() && targets.len() >= 2 {
+        let fresh = {
+            let sessions = state.sessions.lock().map_err(|e| e.to_string())?;
+            sessions.get(&silo.id).and_then(|session| {
+                let me = silentsilo_vfs::device_id(&session.conn).ok()?;
+                silentsilo_vfs::versions::content_written_after(
+                    &session.conn,
+                    applied_through,
+                    me,
+                    RELAY_PER_PASS,
+                )
+                .ok()
+            })
+        };
+        let paths = silentsilo_vault::VaultPaths::new(root.clone());
+        for blob in fresh.unwrap_or_default() {
+            if paths.blob_path(blob).is_file() {
+                continue;
+            }
+            let mut holders: Vec<(Uuid, &dyn ObjectStore)> = Vec::new();
+            let mut lacking = false;
+            for target in targets.iter().filter(|t| pushed_to.contains(&t.id)) {
+                match target.store.head(&format!("blobs/{blob}.sslo")).await {
+                    Ok(Some(_)) => holders.push((target.id, &*target.store)),
+                    Ok(None) => lacking = true,
+                    Err(_) => {}
+                }
+            }
+            if !lacking || holders.is_empty() {
+                continue;
+            }
+            if sync::fetch_blob_from_targets(&holders, &root, blob, false)
+                .await
+                .is_ok()
+            {
+                for (target, _) in &holders {
+                    let _ = silentsilo_vault::record_blob_delivered(&root, blob, *target);
+                }
+            }
+        }
     }
 
     // ── Content out ─────────────────────────────────────────────────
@@ -2581,6 +2670,9 @@ async fn run_compaction(
 /// has been wasted for a day is no worse than storage wasted for a minute.
 const BLOB_SWEEP_INTERVAL_SECS: i64 = 24 * 60 * 60;
 
+/// How much new content a pass brings down to send on to other copies.
+const RELAY_PER_PASS: usize = 200;
+
 /// How long content stays in storage after this device first saw nothing
 /// point at it. A device that has not synced meanwhile can still write a
 /// record naming it: a move made on top of an edit or a purge it had not
@@ -2699,7 +2791,17 @@ async fn run_blob_sweep(
 
     let listed: std::collections::HashSet<Uuid> = outcome.listed.iter().copied().collect();
     let mut missing: Vec<Uuid> = referenced.difference(&listed).copied().collect();
-    missing.sort();
+    // Content no copy had last time goes after the rest, the one asked
+    // longest ago first: the share of each sweep is capped, and taken in id
+    // order it was spent on the same lost content every day, so content
+    // that could come back never did.
+    let absent: std::collections::HashMap<Uuid, usize> =
+        silentsilo_vault::list_absent_blob_ids(&silo.path)
+            .into_iter()
+            .enumerate()
+            .map(|(at, id)| (id, at))
+            .collect();
+    missing.sort_by_key(|id| (absent.get(id).map_or((0, 0), |at| (1, *at)), *id));
     let restored = if missing.is_empty() {
         0
     } else {
@@ -2710,6 +2812,10 @@ async fn run_blob_sweep(
             .collect();
         let put_back =
             sync::restore_missing_blobs((target, store), &others, &silo.path, &missing).await;
+        // Every copy was read for this sweep, so none of them has these.
+        for blob in &put_back.unavailable {
+            let _ = silentsilo_vault::record_blob_absent(&silo.path, *blob);
+        }
         put_back.restored.len()
     };
 

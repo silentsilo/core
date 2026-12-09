@@ -24,6 +24,9 @@ impl Host for Targets {
     fn targets(&self, _silo_id: Uuid) -> Vec<BackupTarget> {
         self.0.clone()
     }
+    fn relays_content(&self) -> bool {
+        true
+    }
 }
 
 fn target(path: &Path) -> BackupTarget {
@@ -299,4 +302,173 @@ async fn content_one_copy_lost_comes_back_from_the_other() {
     let report = a.pass().await;
     assert_eq!(report.blobs_restored, 1, "{report:?}");
     assert!(in_storage(first.path(), blob));
+}
+
+#[tokio::test]
+async fn content_gone_everywhere_does_not_hold_back_content_that_can_come_back() {
+    let storage = tempfile::tempdir().unwrap();
+    let a = Device::new(Uuid::new_v4(), None, &[storage.path()]);
+    let docs = a.folder("Docs");
+    let mut blobs: Vec<Uuid> = (0..110)
+        .map(|i| {
+            a.import(docs, &format!("f{i}.txt"), format!("v{i}").as_bytes())
+                .1
+        })
+        .collect();
+    a.pass().await;
+    // The one that can come back sorts after every one that cannot.
+    blobs.sort();
+    let kept = blobs.pop().unwrap();
+    for blob in &blobs {
+        std::fs::remove_file(storage.path().join(format!("blobs/{blob}.sslo"))).unwrap();
+        silentsilo_vault::remove_blob_from_cache(&a.root(), *blob).unwrap();
+    }
+    // Lost from storage, still on this device.
+    std::fs::remove_file(storage.path().join(format!("blobs/{kept}.sslo"))).unwrap();
+
+    a.pass().await;
+    a.pass().await;
+    assert!(
+        in_storage(storage.path(), kept),
+        "held back by content gone everywhere"
+    );
+}
+
+// ── A copy's role for every device ───────────────────────────────────────
+
+#[tokio::test]
+async fn a_copy_marked_never_delete_on_one_device_is_never_delete_on_another() {
+    let storage = tempfile::tempdir().unwrap();
+    // A marked it never-delete; B joined from it, which leaves B's own
+    // setting at an ordinary copy.
+    let mut a = Device::new(Uuid::new_v4(), None, &[storage.path()]);
+    a.host.0[0].role = TargetRole::Archive;
+    let vault_id = a.state.sessions.lock().unwrap()[&a.silo.id].vault_id;
+    let b = Device::new(vault_id, Some(&a), &[storage.path()]);
+    let docs = a.folder("Docs");
+    a.pass().await;
+    b.pass().await;
+
+    let (file, blob) = b.import(docs, "report.txt", b"kept");
+    b.pass().await;
+    b.with(|vfs, _| vfs.trash_file(file).unwrap());
+    b.with(|vfs, _| vfs.empty_trash().unwrap());
+    b.pass().await;
+    b.age_candidates();
+    b.pass().await;
+    assert!(
+        in_storage(storage.path(), blob),
+        "a device that joined from a never-delete copy deleted there"
+    );
+}
+
+#[tokio::test]
+async fn a_never_delete_copy_stays_so_after_its_role_stops_checking() {
+    let storage = tempfile::tempdir().unwrap();
+    let mut a = Device::new(Uuid::new_v4(), None, &[storage.path()]);
+    a.host.0[0].role = TargetRole::Archive;
+    let vault_id = a.state.sessions.lock().unwrap()[&a.silo.id].vault_id;
+    let b = Device::new(vault_id, Some(&a), &[storage.path()]);
+    a.pass().await;
+    b.pass().await;
+    // What a key rotation leaves: a role tagged under a key no longer used.
+    let role = storage.path().join("destination/role.sealed");
+    std::fs::remove_file(&role).unwrap();
+    std::fs::write(&role, b"not a role").unwrap();
+
+    let docs = b.folder("Docs");
+    let (file, blob) = b.import(docs, "report.txt", b"kept");
+    b.pass().await;
+    b.with(|vfs, _| vfs.trash_file(file).unwrap());
+    b.with(|vfs, _| vfs.empty_trash().unwrap());
+    b.pass().await;
+    b.age_candidates();
+    b.pass().await;
+    assert!(
+        in_storage(storage.path(), blob),
+        "deleted once the role stopped checking"
+    );
+    // And B wrote it back, readable again.
+    assert_ne!(std::fs::read(&role).unwrap(), b"not a role");
+}
+
+#[tokio::test]
+async fn an_ordinary_copy_with_no_role_still_sweeps() {
+    let storage = tempfile::tempdir().unwrap();
+    let (a, _b, _c, docs) = fleet(storage.path()).await;
+    let (file, blob) = a.import(docs, "report.txt", b"gone");
+    a.pass().await;
+    a.with(|vfs, _| vfs.trash_file(file).unwrap());
+    a.with(|vfs, _| vfs.empty_trash().unwrap());
+    a.pass().await;
+    a.age_candidates();
+    a.pass().await;
+    assert!(!in_storage(storage.path(), blob));
+    assert!(!storage.path().join("destination/role.sealed").exists());
+}
+
+// ── Copies in common ─────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn phones_on_different_copies_are_reported_by_the_device_that_sees_both() {
+    let (d, e) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let desktop = Device::new(Uuid::new_v4(), None, &[d.path(), e.path()]);
+    let vault_id = desktop.state.sessions.lock().unwrap()[&desktop.silo.id].vault_id;
+    let a = Device::new(vault_id, Some(&desktop), &[d.path()]);
+    let b = Device::new(vault_id, Some(&desktop), &[e.path()]);
+    a.pass().await;
+    b.pass().await;
+    desktop.pass().await;
+
+    let found =
+        silentsilo_app::destination::islands(&desktop.state, &desktop.host, desktop.silo.id, None)
+            .expect("no island reported");
+    assert_eq!(found.devices.len(), 3);
+    // The phones see only their own copy, where everyone they see is.
+    assert!(silentsilo_app::destination::islands(&a.state, &a.host, a.silo.id, None).is_none());
+}
+
+#[tokio::test]
+async fn phones_sharing_a_copy_are_no_island_until_that_copy_would_go() {
+    let (d, e) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let desktop = Device::new(Uuid::new_v4(), None, &[d.path(), e.path()]);
+    let vault_id = desktop.state.sessions.lock().unwrap()[&desktop.silo.id].vault_id;
+    let a = Device::new(vault_id, Some(&desktop), &[d.path()]);
+    let b = Device::new(vault_id, Some(&desktop), &[d.path(), e.path()]);
+    a.pass().await;
+    b.pass().await;
+    desktop.pass().await;
+    let host = &desktop.host;
+    let silo = desktop.silo.id;
+    assert!(silentsilo_app::destination::islands(&desktop.state, host, silo, None).is_none());
+
+    // Without D, A is on no copy the desktop keeps.
+    let d_id = host.0[0].config.target_id();
+    assert!(silentsilo_app::destination::islands(&desktop.state, host, silo, Some(d_id)).is_some());
+    let e_id = host.0[1].config.target_id();
+    assert!(silentsilo_app::destination::islands(&desktop.state, host, silo, Some(e_id)).is_none());
+}
+
+#[tokio::test]
+async fn a_file_added_on_one_copy_reaches_the_other_in_the_bridges_next_pass() {
+    let (d, e) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let desktop = Device::new(Uuid::new_v4(), None, &[d.path(), e.path()]);
+    let vault_id = desktop.state.sessions.lock().unwrap()[&desktop.silo.id].vault_id;
+    let phone = Device::new(vault_id, Some(&desktop), &[d.path()]);
+    let docs = desktop.folder("Docs");
+    desktop.pass().await;
+    phone.pass().await;
+
+    let (_, blob) = phone.import(docs, "photo.jpg", b"from the phone");
+    phone.pass().await;
+    assert!(in_storage(d.path(), blob) && !in_storage(e.path(), blob));
+    // Not the daily sweep: it already ran today.
+    let report = run_sync_pass(&desktop.state, &desktop.host, &desktop.silo)
+        .await
+        .unwrap();
+    assert!(report.targets.iter().all(|t| t.failed.is_none()));
+    assert!(
+        in_storage(e.path(), blob),
+        "not passed on to the other copy"
+    );
 }

@@ -37,6 +37,7 @@ pub use key_sync::{
     reconcile_key_envelopes, reconcile_key_envelopes_with, recovery_off_date, revocation_marks,
     revocation_marks_proven, revoked_at,
 };
+pub mod destination;
 pub mod unlock_password;
 pub mod versions;
 
@@ -3056,12 +3057,8 @@ pub async fn settle_recovery_envelope(
         .unwrap_or(0)
         .saturating_add(silentsilo_vault::RECOVERY_AHEAD_SECS);
 
-    let mut disabled_at: Option<i64> = None;
-    for (store, _) in targets {
-        if let Ok(Some(at)) = revoked_at(*store, kek, RECOVERY_MARKER_ID).await {
-            disabled_at = Some(disabled_at.map_or(at, |d| d.max(at)));
-        }
-    }
+    let stores: Vec<&dyn ObjectStore> = targets.iter().map(|(store, _)| *store).collect();
+    let disabled_at = crate::key_sync::settle_marker(&stores, kek, RECOVERY_MARKER_ID).await;
     if let Some(off) = disabled_at {
         if recovery.as_ref().is_some_and(|r| r.created_at <= off) {
             silentsilo_vault::clear_recovery_envelope(vault_root);
@@ -3164,6 +3161,42 @@ pub async fn fetch_recovery_envelope(
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|e| SyncError::Vault(e.to_string()))
+}
+
+/// Every recovery envelope `stores` hold, newest first, each once. For a
+/// code typed on a device whose own envelope does not take it: the code may
+/// have been made on a device that reaches other copies than the first.
+/// Pass the copies that allow deletes first: a never-delete copy can keep
+/// the envelope of a code since turned off.
+pub async fn stored_recovery_envelopes(stores: &[&dyn ObjectStore]) -> Vec<RecoveryEnvelope> {
+    let mut found: Vec<RecoveryEnvelope> = Vec::new();
+    for store in stores {
+        if let Ok(Some(envelope)) = fetch_recovery_envelope(*store).await
+            && !found.iter().any(|f| f.salt == envelope.salt)
+        {
+            found.push(envelope);
+        }
+    }
+    found.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    found
+}
+
+/// Whether any of `stores` says the code behind an envelope made at
+/// `created_at` was turned off. An envelope a code opens is not enough on
+/// its own: a never-delete copy keeps one after the code is turned off.
+pub async fn recovery_turned_off_since(
+    stores: &[&dyn ObjectStore],
+    kek: &ContentKek,
+    created_at: i64,
+) -> bool {
+    for store in stores {
+        if let Ok(Some(off)) = revoked_at(*store, kek, RECOVERY_MARKER_ID).await
+            && off >= created_at
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Removes the published envelope, so the written-down code stops working

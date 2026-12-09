@@ -1143,3 +1143,44 @@ async fn a_pass_that_fails_part_way_still_ends_with_a_report() {
     assert!(reports[0].error.is_some(), "{:?}", reports[0]);
     assert_eq!(reports[0].silo_id, device.silo.id.to_string());
 }
+
+#[tokio::test]
+async fn storage_emptied_and_connected_again_gets_the_content_back() {
+    let device = Device::new(Uuid::new_v4(), None);
+    let storage = tempfile::tempdir().unwrap();
+    let target = folder_target(storage.path().to_path_buf(), TargetRole::Working);
+    *device.host.targets.lock().unwrap() = vec![target.clone()];
+    let folder = {
+        let sessions = device.state.sessions.lock().unwrap();
+        Vfs::new(&sessions[&device.silo.id])
+            .root_folder_id()
+            .unwrap()
+    };
+    let file = silentsilo_app::files::import_file(
+        &device.state,
+        &device.silo,
+        folder,
+        &mut &b"kept"[..],
+        "a.txt",
+        None,
+    )
+    .unwrap();
+    device.pass().await;
+    let blob = storage.path().join(format!("blobs/{}.sslo", file.blob_id));
+    assert!(blob.is_file());
+
+    // Disconnected, the place emptied by hand, then connected again.
+    device.host.targets.lock().unwrap().clear();
+    device.pass().await;
+    std::fs::remove_dir_all(storage.path()).unwrap();
+    std::fs::create_dir_all(storage.path()).unwrap();
+    *device.host.targets.lock().unwrap() = vec![target];
+    // The first pass finds the records gone, the next sends them again.
+    device.pass().await;
+    device.pass().await;
+    let records = std::fs::read_dir(storage.path().join("ops"))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert!(records > 0, "the records were not sent again");
+    assert!(blob.is_file(), "the content was not sent again");
+}

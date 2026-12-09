@@ -118,6 +118,16 @@ pub fn record_blob_delivered(
     Ok(())
 }
 
+/// Forgets which blobs `target` holds, so the next push asks it for each
+/// one again: its folder was emptied at the provider.
+pub fn forget_blob_deliveries(vault_root: &Path, target: Uuid) -> Result<usize, VaultError> {
+    let conn = open_cache_db(vault_root)?;
+    Ok(conn.execute(
+        "DELETE FROM blob_delivery WHERE target = ?1",
+        params![target.to_string()],
+    )?)
+}
+
 /// Marks as synced every blob that all `targets` hold, and forgets rows for
 /// targets that are no longer configured. `synced` gates eviction, so it has
 /// to mean every copy has it, not merely one.

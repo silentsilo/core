@@ -265,7 +265,7 @@ pub async fn expire_audit_segments(
     let cache = root.join(CACHE_DIR);
 
     let mut removed = std::collections::HashSet::new();
-    for target in host.targets(silo.id) {
+    for target in crate::destination::targets_with_roles(state, host, silo.id) {
         if !target.role.allows_delete() {
             continue;
         }
