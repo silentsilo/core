@@ -11,10 +11,12 @@ publish = false
 silentsilo-app = { workspace = true }
 # The simulated clock: months of graces in hours.
 silentsilo-core = { workspace = true, features = ["sim-clock"] }
+silentsilo-crypto = { workspace = true }
 silentsilo-store = { workspace = true }
 silentsilo-sync = { workspace = true }
 silentsilo-vault = { workspace = true }
 silentsilo-vfs = { workspace = true }
+hex = "0.4"
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

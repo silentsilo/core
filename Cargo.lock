@@ -4845,12 +4845,14 @@ dependencies = [
 name = "silentsilo-soak"
 version = "1.14.1"
 dependencies = [
+ "hex",
  "libc",
  "rusqlite 0.43.0",
  "serde",
  "serde_json",
  "silentsilo-app 1.14.1",
  "silentsilo-core 1.14.1",
+ "silentsilo-crypto 1.14.1",
  "silentsilo-store 1.14.1",
  "silentsilo-sync 1.14.1",
  "silentsilo-vault 1.14.1",

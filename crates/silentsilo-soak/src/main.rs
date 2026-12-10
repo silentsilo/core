@@ -24,6 +24,11 @@
 //! no islands while copy 0 is common, nothing deleted from a copy that
 //! stayed never-delete, and the sweep's grace per ordinary copy.
 //!
+//! With `--rotate-every K` (one copy only), device 0 replaces the silo's
+//! key after every K-th check that left nobody out, the way the desktop
+//! does, and the others rejoin with the key when their pass says so. Every
+//! file must still open on every device after.
+//!
 //! Besides what survives, every check asks each file's newest earlier
 //! versions, as many as the smallest count the silo was ever set to keep, to
 //! open: an earlier version the sweep let go before its time is a failure.
@@ -96,6 +101,7 @@ struct Args {
     copies: usize,
     /// For a settle: the password every device must hold now ("" for none).
     password: Option<String>,
+    rotate_every: u64,
 }
 
 fn args() -> Args {
@@ -117,6 +123,7 @@ fn args() -> Args {
         keep: silentsilo_vfs::versions::VERSIONS_KEPT,
         copies: 1,
         password: None,
+        rotate_every: 0,
     };
     while let Some(flag) = raw.next() {
         let mut value = || raw.next().unwrap_or_else(|| panic!("{flag} needs a value"));
@@ -136,6 +143,7 @@ fn args() -> Args {
             "--keep" => args.keep = value().parse().expect("a number"),
             "--copies" => args.copies = value().parse().expect("a number of copies"),
             "--password" => args.password = Some(value()),
+            "--rotate-every" => args.rotate_every = value().parse().expect("a number of checks"),
             other => panic!("unknown argument {other}"),
         }
     }
@@ -151,6 +159,7 @@ fn main() {
         "settle" => device(&args, Mode::Settle { compact: args.out }),
         "inspect" => device(&args, Mode::Inspect),
         "rederive" => device(&args, Mode::Rederive),
+        "rotate" => device(&args, Mode::Rotate),
         _ => {
             eprintln!("usage: silentsilo-soak run --work <dir> [--storage <file>] [--devices 3]");
             std::process::exit(2);
@@ -366,6 +375,11 @@ fn supervise(args: &Args) {
         report(work, &format!("new silo {}", silo.vault_id));
     }
 
+    assert!(
+        args.rotate_every == 0 || load_silo(work).targets.len() == 1,
+        "--rotate-every needs a silo with one copy: a copy the rotating device does not reach \
+         misses the rotation, and how that is put right is not modelled here"
+    );
     let mut progress = load_progress(work);
     if progress.complete {
         report(
@@ -503,6 +517,22 @@ fn supervise(args: &Args) {
                     report(work, &format!("check {checks} FAILED: {why}"));
                     std::process::exit(1);
                 }
+            }
+            if args.rotate_every > 0
+                && left_out.is_none()
+                && checks.is_multiple_of(args.rotate_every)
+            {
+                let ok = spawn(work, "rotate", 0, &[])
+                    .wait()
+                    .is_ok_and(|s| s.success());
+                if !ok {
+                    report(
+                        work,
+                        &format!("key replacement after check {checks} FAILED, see dev-0.log"),
+                    );
+                    std::process::exit(1);
+                }
+                report(work, &format!("key replaced after check {checks}"));
             }
             asleep_until = vec![Instant::now(); args.devices];
             next_check = Instant::now() + Duration::from_secs(args.check_every);
@@ -926,6 +956,8 @@ enum Mode {
     },
     /// Prints the rows and records behind files named `--name`.
     Inspect,
+    /// Replaces the silo's key, keeping the soak's key, as the desktop does.
+    Rotate,
     /// Derives the state again from the base and the log, and writes the
     /// picture that gives to `rederived.json`: a picture that differs from
     /// the settled one is state the log does not explain.
@@ -1033,6 +1065,7 @@ fn device(args: &Args, mode: Mode) {
                     .await
             }
             Mode::Inspect => dev.inspect(&args.name),
+            Mode::Rotate => dev.rotate().await,
             Mode::Rederive => {
                 // The path a schema change takes: marked stale, the derived
                 // tables are dropped and replayed from the base and the log.
@@ -1053,6 +1086,25 @@ fn device(args: &Args, mode: Mode) {
             }
         }
     });
+}
+
+/// Sets this device up from copy 0 with the soak's key, as "Set up from
+/// backup storage" does.
+async fn join_with_key(host: &SoakHost, root: &Path) -> VaultSession {
+    let store = host.all[0].open().expect("the storage opens");
+    let offer = flows::key_join_begin(&*store)
+        .await
+        .expect("a silo to join");
+    let join = flows::key_join_open(&*store, &offer, KEY_ID, &WRAP)
+        .await
+        .expect("the key joins");
+    let session = flows::recovery_join_provision(&*store, &join, root.to_path_buf(), "secret")
+        .await
+        .expect("provisioned");
+    let plan = silentsilo_sync::fetch_join_plan_reporting(&*store, join.dek(), &mut |_, _| {})
+        .await
+        .expect("a join plan");
+    flows::join_finish(session, plan).expect("joined").0
 }
 
 impl Dev {
@@ -1076,21 +1128,7 @@ impl Dev {
             flows::enrol_device_key(&session, &key()).unwrap();
             session
         } else {
-            let store = host.all[0].open().expect("the storage opens");
-            let offer = flows::key_join_begin(&*store)
-                .await
-                .expect("a silo to join");
-            let join = flows::key_join_open(&*store, &offer, KEY_ID, &WRAP)
-                .await
-                .expect("the key joins");
-            let session = flows::recovery_join_provision(&*store, &join, root.clone(), "secret")
-                .await
-                .expect("provisioned");
-            let plan =
-                silentsilo_sync::fetch_join_plan_reporting(&*store, join.dek(), &mut |_, _| {})
-                    .await
-                    .expect("a join plan");
-            flows::join_finish(session, plan).expect("joined").0
+            join_with_key(&host, &root).await
         };
         let state = AppState::default();
         state.open_session(&host, silo.vault_id, session).unwrap();
@@ -1138,7 +1176,11 @@ impl Dev {
             println!("rebuilt behind a compaction, {kept} offline changes kept");
             return 1;
         }
-        assert!(!report.needs_rejoin, "sent to rejoin: {report:?}");
+        if report.needs_rejoin {
+            self.rejoin().await;
+            println!("rejoined after a key change elsewhere");
+            return 1;
+        }
         assert!(report.unreadable.is_empty(), "unreadable: {report:?}");
         report.ops_pushed + report.ops_applied + report.blobs_uploaded
     }
@@ -1172,6 +1214,10 @@ impl Dev {
             self.pass().await;
             std::fs::write(self.dir.join("ready"), b"").unwrap();
         }
+        // A pass before any change: after a key replacement elsewhere it is
+        // what sends this device to rejoin, and a change made before that
+        // would go with the silo it rejoins over.
+        self.pass().await;
         let mut last_pass = Instant::now();
         let mut done = 0u64;
         loop {
@@ -1537,6 +1583,103 @@ impl Dev {
                 });
             }
         }
+    }
+
+    /// Replaces the silo's key the way the desktop's `vault_rotate_key` does,
+    /// keeping the soak's key: staged beside the old one, every copy
+    /// re-sealed, the key file and a new recovery code committed, then
+    /// locked. The password goes first: the soak cannot type it again.
+    async fn rotate(&self) {
+        let root = self.silo.path.clone();
+        if flows::has_password(&root) {
+            let at = silentsilo_core::clock::unix_secs();
+            let note = |done| Ledger::Password {
+                at,
+                password: None,
+                done,
+            };
+            self.ledger(&note(false));
+            let (dek, kek) = {
+                let sessions = self.state.sessions.lock().unwrap();
+                let s = &sessions[&self.silo.id];
+                (s.dek.clone(), s.kek.clone())
+            };
+            let stores: Vec<Box<dyn silentsilo_store::ObjectStore>> = self
+                .host
+                .configs()
+                .iter()
+                .map(|c| c.open().unwrap())
+                .collect();
+            let targets: Vec<(&dyn silentsilo_store::ObjectStore, bool)> =
+                stores.iter().map(|s| (&**s, true)).collect();
+            flows::remove_unlock_password_by(&root, &kek, &dek, &targets, true)
+                .await
+                .expect("the password is removed");
+            self.ledger(&note(true));
+            // Sent before the key moves on.
+            self.pass().await;
+        }
+        let (old, kek) = {
+            let sessions = self.state.sessions.lock().unwrap();
+            let s = &sessions[&self.silo.id];
+            (s.dek.clone(), s.kek.clone())
+        };
+        let new = silentsilo_crypto::generate_dek();
+        silentsilo_vault::rotation::stage_rotation(&root, &new, &kek, &old).unwrap();
+        for config in self.host.configs() {
+            let store = config.open().unwrap();
+            let outcome =
+                silentsilo_sync::reseal_under_new_key(&*store, &old, &new, &mut |_, _| {})
+                    .await
+                    .unwrap();
+            assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        }
+        let mut keys = silentsilo_vault::load_fido_keys(&root).unwrap();
+        for credential in keys.keys.iter_mut() {
+            if credential.credential_id == KEY_ID {
+                credential.wrapped_dek =
+                    hex::encode(silentsilo_vault::wrap_dek_bytes(&new, &WRAP).unwrap());
+            } else {
+                credential.revoked = true;
+            }
+        }
+        let (_code, recovery) = silentsilo_vault::create_recovery_envelope(&new, &kek).unwrap();
+        let paths = silentsilo_vault::VaultPaths::new(root.clone());
+        {
+            let sessions = self.state.sessions.lock().unwrap();
+            sessions[&self.silo.id]
+                .stage_local_backup(&new, &paths.db_enc_staged_path())
+                .unwrap();
+        }
+        silentsilo_vault::rotation::commit_rotation_with(
+            &root,
+            &keys,
+            silentsilo_vault::Authority::Machine,
+            Some(&recovery),
+        )
+        .unwrap();
+        self.state.close_session(&self.host, self.silo.id).unwrap();
+        silentsilo_core::rename_with_retry(&paths.db_enc_staged_path(), &paths.db_enc_path())
+            .unwrap();
+        std::fs::copy(paths.db_enc_path(), paths.db_enc_backup_path()).unwrap();
+        for config in self.host.configs() {
+            silentsilo_sync::push_recovery_envelope(&*config.open().unwrap(), &recovery)
+                .await
+                .unwrap();
+        }
+        println!("replaced the silo's key");
+    }
+
+    /// What a person does when a pass says the key was replaced elsewhere:
+    /// this device's silo goes, and it is set up again from storage with
+    /// the key.
+    async fn rejoin(&self) {
+        self.state.close_session(&self.host, self.silo.id).unwrap();
+        std::fs::remove_dir_all(&self.silo.path).unwrap();
+        let session = join_with_key(&self.host, &self.silo.path).await;
+        self.state
+            .open_session(&self.host, self.silo.id, session)
+            .unwrap();
     }
 
     /// Sets a new unlock password, or removes it, as a person does from
