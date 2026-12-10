@@ -94,6 +94,8 @@ struct Args {
     day_every: u64,
     keep: usize,
     copies: usize,
+    /// For a settle: the password every device must hold now ("" for none).
+    password: Option<String>,
 }
 
 fn args() -> Args {
@@ -114,6 +116,7 @@ fn args() -> Args {
         day_every: 600,
         keep: silentsilo_vfs::versions::VERSIONS_KEPT,
         copies: 1,
+        password: None,
     };
     while let Some(flag) = raw.next() {
         let mut value = || raw.next().unwrap_or_else(|| panic!("{flag} needs a value"));
@@ -132,6 +135,7 @@ fn args() -> Args {
             "--day-every" => args.day_every = value().parse().expect("seconds"),
             "--keep" => args.keep = value().parse().expect("a number"),
             "--copies" => args.copies = value().parse().expect("a number of copies"),
+            "--password" => args.password = Some(value()),
             other => panic!("unknown argument {other}"),
         }
     }
@@ -602,8 +606,20 @@ fn check(work: &Path, devices: usize, left_out: Option<usize>) -> Result<String,
         .min()
         .unwrap_or(silentsilo_vfs::versions::VERSIONS_KEPT)
         .to_string();
+    // The password every device must hold: the last change that is known
+    // to have happened. Not asked with a device left out (its change may not
+    // have left it), nor when the last change may not have happened.
+    let password = if left_out.is_some() {
+        None
+    } else {
+        expected_password(work, devices)
+    };
     let settle = |n: usize, compact: bool| -> Result<Picture, String> {
         let mut extra = vec!["--keep", keep.as_str()];
+        if let Some(p) = &password {
+            extra.push("--password");
+            extra.push(p.as_str());
+        }
         if compact {
             extra.push("--compact");
         }
@@ -660,7 +676,10 @@ fn check(work: &Path, devices: usize, left_out: Option<usize>) -> Result<String,
                 Ledger::Added { hash } if !left => {
                     added.insert(hash);
                 }
-                Ledger::Added { .. } | Ledger::Keep { .. } => {}
+                Ledger::Added { .. }
+                | Ledger::Keep { .. }
+                | Ledger::Password { .. }
+                | Ledger::Ordinary { .. } => {}
                 Ledger::MayRemove { hashes } => may_go.extend(hashes),
             }
         }
@@ -700,6 +719,11 @@ fn check(work: &Path, devices: usize, left_out: Option<usize>) -> Result<String,
     }
     let leaked = sweep_check(work, &pictures, now)?;
     for (p, n) in pictures.iter().zip(&everyone) {
+        if let Some(why) = &p.password_wrong {
+            return Err(format!("device {n}: {why}"));
+        }
+    }
+    for (p, n) in pictures.iter().zip(&everyone) {
         if !p.unopened_versions.is_empty() {
             return Err(format!(
                 "device {n} cannot open earlier versions {:?}",
@@ -715,6 +739,47 @@ fn check(work: &Path, devices: usize, left_out: Option<usize>) -> Result<String,
         left_out.map_or("none".to_string(), |n| format!("device {n}")),
         (now as u64).saturating_sub(real_secs()) / DAY,
     ))
+}
+
+/// The password the last unlock-password change left ("" for none), when
+/// that change is known to have happened. `None` before any change, or when
+/// the latest one was started and not seen to finish.
+fn expected_password(work: &Path, devices: usize) -> Option<String> {
+    let mut changes: Vec<(i64, Option<String>, bool)> = Vec::new();
+    for n in 0..devices {
+        let Ok(raw) = std::fs::read_to_string(work.join(format!("dev-{n}")).join("ledger.jsonl"))
+        else {
+            continue;
+        };
+        for line in raw.lines() {
+            if let Ok(Ledger::Password { at, password, done }) = serde_json::from_str(line) {
+                changes.push((at, password, done));
+            }
+        }
+    }
+    let (at, password, _) = changes.iter().max_by_key(|(at, ..)| *at)?;
+    let finished = changes
+        .iter()
+        .any(|(a, p, done)| a == at && p == password && *done);
+    finished.then(|| password.clone().unwrap_or_default())
+}
+
+/// The last time any device set `target` back to ordinary, by the ledgers.
+fn ordinary_since(work: &Path, target: Uuid) -> i64 {
+    let mut latest = 0;
+    for entry in std::fs::read_dir(work).into_iter().flatten().flatten() {
+        let Ok(raw) = std::fs::read_to_string(entry.path().join("ledger.jsonl")) else {
+            continue;
+        };
+        for line in raw.lines() {
+            if let Ok(Ledger::Ordinary { target: t, at }) = serde_json::from_str(line)
+                && t == target
+            {
+                latest = latest.max(at);
+            }
+        }
+    }
+    latest
 }
 
 /// Objects under `prefix` in a folder copy, by name.
@@ -773,17 +838,26 @@ fn sweep_check(work: &Path, pictures: &[Picture], now: i64) -> Result<usize, Str
             continue;
         };
         let name = target.to_string();
-        let seen: Vec<bool> = pictures
+        let seen: Vec<(bool, i64)> = pictures
             .iter()
             .filter_map(|p| {
                 p.copies
                     .iter()
-                    .find(|(t, _)| *t == target)
-                    .map(|(_, nd)| *nd)
+                    .find(|(t, ..)| *t == target)
+                    .map(|(_, nd, since)| (*nd, *since))
             })
             .collect();
-        let never_delete = seen.iter().any(|nd| *nd);
+        let never_delete = seen.iter().any(|(nd, _)| *nd);
         let used = !seen.is_empty();
+        // Each device counts the grace from its own first sweep of the copy,
+        // so it runs from when the longest-standing device took the copy on,
+        // if that is later than the blob was first seen.
+        let users_since = seen
+            .iter()
+            .map(|(_, since)| *since)
+            .min()
+            .unwrap_or(0)
+            .max(ordinary_since(work, target));
         let mut held = folder_objects(&path, "blobs");
         held.extend(
             folder_objects(&path, "versions")
@@ -822,7 +896,7 @@ fn sweep_check(work: &Path, pictures: &[Picture], now: i64) -> Result<usize, Str
             first_seen.entry(key.clone()).or_insert(now);
         }
         for key in &unreferenced {
-            let since = first_seen[key];
+            let since = first_seen[key].max(users_since);
             if now - since > limit {
                 return Err(format!(
                     "blob {key} is still in copy {path:?} {} days after it was first seen unreferenced",
@@ -867,6 +941,18 @@ enum Ledger {
     MayRemove { hashes: Vec<String> },
     /// The silo was set to keep this many earlier versions.
     Keep { n: usize },
+    /// The unlock password set (`Some`) or removed (`None`) at `at`, by
+    /// the simulated clock. Written before (`done: false`) and after: a
+    /// change with no second line may or may not have happened.
+    Password {
+        at: i64,
+        password: Option<String>,
+        done: bool,
+    },
+    /// A copy about to be set back to ordinary at `at`: what it kept waits
+    /// the whole grace from then. Written before, so a kill can only make
+    /// the check wait longer.
+    Ordinary { target: Uuid, at: i64 },
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -890,13 +976,17 @@ struct Picture {
     /// Every blob this device still needs: content, trash, attachments.
     #[serde(default)]
     referenced: BTreeSet<Uuid>,
-    /// The copies on this device's list, and whether it treats each as
-    /// never-delete.
+    /// The copies on this device's list, whether it treats each as
+    /// never-delete, and since when it has it, by the simulated clock.
     #[serde(default)]
-    copies: Vec<(Uuid, bool)>,
+    copies: Vec<(Uuid, bool, i64)>,
     /// Whether this device sees devices with no copy in common.
     #[serde(default)]
     islands: bool,
+    /// When the check named a password: whether this device's state agrees
+    /// with it, and why not.
+    #[serde(default)]
+    password_wrong: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -938,7 +1028,10 @@ fn device(args: &Args, mode: Mode) {
         let dev = Dev::open(args.n, dir, silo).await;
         match mode {
             Mode::Work => dev.work(args.n).await,
-            Mode::Settle { compact } => dev.settle(compact, args.keep).await,
+            Mode::Settle { compact } => {
+                dev.settle(compact, args.keep, args.password.as_deref())
+                    .await
+            }
             Mode::Inspect => dev.inspect(&args.name),
             Mode::Rederive => {
                 // The path a schema change takes: marked stale, the derived
@@ -1139,7 +1232,7 @@ impl Dev {
     async fn act(&self, rng: &mut Rng) {
         const NAMES: &[&str] = &["a.txt", "A.txt", "report.pdf", "notă.md", "big.bin"];
         const FOLDERS: &[&str] = &["Docs", "docs", "Photos", "Școală"];
-        match rng.below(23) {
+        match rng.below(24) {
             0..=7 => {
                 let Some(folder) = rng.pick(&self.folders()) else {
                     return;
@@ -1292,6 +1385,11 @@ impl Dev {
                     self.ledger(&Ledger::Added { hash });
                 }
             }
+            23 => {
+                if rng.below(8) == 0 {
+                    self.change_password(rng).await;
+                }
+            }
             22 => {
                 if self.host.all.len() > 1 && rng.below(3) == 0 {
                     self.change_copies(rng).await;
@@ -1326,7 +1424,7 @@ impl Dev {
 
     /// Syncs until a pass moves nothing, compacts first when asked, then
     /// writes what this device shows and opens every file it holds.
-    async fn settle(&self, compact: bool, keep: usize) {
+    async fn settle(&self, compact: bool, keep: usize, password: Option<&str>) {
         // Every backoff over, as it would be by the time anyone looked.
         self.conn(|_, conn| {
             for target in &self.host.configs() {
@@ -1357,6 +1455,9 @@ impl Dev {
             let _ = std::fs::remove_file(&dest);
         }
         self.versions(keep, &scratch, &mut picture).await;
+        if let Some(expected) = password {
+            picture.password_wrong = self.password_wrong(expected);
+        }
         std::fs::write(
             self.dir.join("picture.json"),
             serde_json::to_vec(&picture).unwrap(),
@@ -1369,10 +1470,23 @@ impl Dev {
     /// and whether the newest of them opens.
     async fn versions(&self, keep: usize, scratch: &Path, picture: &mut Picture) {
         picture.me = Some(self.conn(|_, conn| silentsilo_vfs::device_id(conn).unwrap()));
+        let since: std::collections::HashMap<Uuid, i64> = self
+            .host
+            .chosen()
+            .iter()
+            .map(|c| (self.host.all[c.index].target_id(), c.added_at))
+            .collect();
         picture.copies =
             silentsilo_app::destination::targets_with_roles(&self.state, &self.host, self.silo.id)
                 .iter()
-                .map(|t| (t.config.target_id(), !t.role.allows_delete()))
+                .map(|t| {
+                    let id = t.config.target_id();
+                    (
+                        id,
+                        !t.role.allows_delete(),
+                        since.get(&id).copied().unwrap_or(0),
+                    )
+                })
                 .collect();
         picture.islands =
             silentsilo_app::destination::islands(&self.state, &self.host, self.silo.id, None)
@@ -1425,6 +1539,97 @@ impl Dev {
         }
     }
 
+    /// Sets a new unlock password, or removes it, as a person does from
+    /// Settings.
+    async fn change_password(&self, rng: &mut Rng) {
+        let (root, vault_id, dek, kek) = {
+            let sessions = self.state.sessions.lock().unwrap();
+            let s = &sessions[&self.silo.id];
+            (
+                s.paths.root.clone(),
+                s.vault_id,
+                s.dek.clone(),
+                s.kek.clone(),
+            )
+        };
+        let stores: Vec<Box<dyn silentsilo_store::ObjectStore>> = self
+            .host
+            .configs()
+            .iter()
+            .filter_map(|c| c.open().ok())
+            .collect();
+        let at = silentsilo_core::clock::unix_secs();
+        let remove = flows::has_password(&root) && rng.below(3) == 0;
+        let password = (!remove).then(|| format!("soak-{:016x}{:016x}", rng.next(), rng.next()));
+        let note = |done| Ledger::Password {
+            at,
+            password: password.clone(),
+            done,
+        };
+        self.ledger(&note(false));
+        let outcome = match &password {
+            Some(password) => {
+                let refs: Vec<&dyn silentsilo_store::ObjectStore> =
+                    stores.iter().map(|s| &**s).collect();
+                flows::set_unlock_password(
+                    flows::OpenSilo {
+                        root: &root,
+                        vault_id,
+                        dek: &dek,
+                        kek: &kek,
+                    },
+                    &refs,
+                    password,
+                    &[],
+                    true,
+                    silentsilo_vault::Authority::Machine,
+                )
+                .await
+                .map(|_| ())
+            }
+            None => {
+                let roles: Vec<bool> = silentsilo_app::destination::targets_with_roles(
+                    &self.state,
+                    &self.host,
+                    self.silo.id,
+                )
+                .iter()
+                .map(|t| t.role.allows_delete())
+                .collect();
+                let targets: Vec<(&dyn silentsilo_store::ObjectStore, bool)> = stores
+                    .iter()
+                    .zip(roles.iter().copied().chain(std::iter::repeat(false)))
+                    .map(|(s, deletes)| (&**s, deletes))
+                    .collect();
+                flows::remove_unlock_password_by(&root, &kek, &dek, &targets, true)
+                    .await
+                    .map(|_| ())
+            }
+        };
+        match outcome {
+            Ok(()) => {
+                self.ledger(&note(true));
+                println!("password {}", if remove { "removed" } else { "set" });
+            }
+            Err(e) => println!("password not changed: {e}"),
+        }
+    }
+
+    /// Whether this device holds the password the check expects: the one
+    /// that opens this silo, or none at all.
+    fn password_wrong(&self, expected: &str) -> Option<String> {
+        let sessions = self.state.sessions.lock().unwrap();
+        let s = &sessions[&self.silo.id];
+        let root = &s.paths.root;
+        if expected.is_empty() {
+            return flows::has_password(root)
+                .then(|| "still holds a password removed elsewhere".to_string());
+        }
+        flows::check_password(root, expected, &s.kek, &s.dek)
+            .err()
+            .map(|e| format!("the current password does not open it here: {e}"))
+    }
+
     /// Adds a copy, removes one, or turns never-delete on or off on one, as
     /// a person does from Settings. Copy 0 stays on every list and ordinary.
     async fn change_copies(&self, rng: &mut Rng) {
@@ -1456,6 +1661,12 @@ impl Dev {
                 if let Some(index) = rng.pick(&mine) {
                     let never_delete = rng.below(2) == 0;
                     let target = self.host.all[index].target_id();
+                    if !never_delete {
+                        self.ledger(&Ledger::Ordinary {
+                            target,
+                            at: silentsilo_core::clock::unix_secs(),
+                        });
+                    }
                     match silentsilo_app::destination::set_role(
                         &self.state,
                         &self.host,

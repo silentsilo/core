@@ -1119,8 +1119,18 @@ async fn pass(
     // The received mark can pass a horizon that still hides records this
     // device never saw: written offline long ago, sent late, and folded into
     // a snapshot and pruned before it fetched them. Once per new horizon,
-    // what its own log says is held against the snapshot.
-    if !behind && horizon > local_horizon {
+    // what its own log says is held against the snapshot. Any copy's
+    // horizon, not only the lowest: devices on different copies leave a copy
+    // with no snapshot whose records reach past the others' horizon (its own
+    // devices'), which held the lowest at nothing, while it never had what a
+    // device writing only to the compacted copy sent just before compacting.
+    let mut highest = horizon;
+    for target in &targets {
+        if let Ok(h) = sync::snapshot_horizon(&*target.store).await {
+            highest = highest.max(h);
+        }
+    }
+    if !behind && highest > local_horizon {
         behind = missed_below_horizon(state, silo, &targets, &dek, vault_id, local_horizon).await?;
     }
     if behind {

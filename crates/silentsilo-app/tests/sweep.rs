@@ -449,6 +449,83 @@ async fn phones_sharing_a_copy_are_no_island_until_that_copy_would_go() {
     assert!(silentsilo_app::destination::islands(&desktop.state, host, silo, Some(e_id)).is_none());
 }
 
+/// Passes until nothing asks for a rebuild, rebuilding from the copy with
+/// the newest snapshot when one does, as the app does.
+async fn settle_rebuilding(device: &mut Device) {
+    for _ in 0..4 {
+        let report = run_sync_pass(&device.state, &device.host, &device.silo)
+            .await
+            .unwrap();
+        if !report.needs_rebuild {
+            continue;
+        }
+        let dek = device.state.sessions.lock().unwrap()[&device.silo.id]
+            .dek
+            .clone();
+        let mut best: Option<(silentsilo_vfs::Snapshot, Vec<silentsilo_vfs::OpRecord>)> = None;
+        for target in &device.host.0 {
+            let store = target.config.open().unwrap();
+            if let Ok(Some(found)) = silentsilo_sync::fetch_rebuild(&*store, &dek).await
+                && best.as_ref().is_none_or(|(b, ops)| {
+                    (found.0.horizon, found.1.len()) > (b.horizon, ops.len())
+                })
+            {
+                best = Some(found);
+            }
+        }
+        let (snapshot, incoming) = best.expect("a snapshot to rebuild from");
+        let mut sessions = device.state.sessions.lock().unwrap();
+        let session = sessions.get_mut(&device.silo.id).unwrap();
+        silentsilo_sync::apply_rebuild(&mut session.conn, &snapshot, incoming).unwrap();
+    }
+}
+
+/// Found by the soak. B writes to D and E, A to D alone. A compacts on D
+/// right after sending a change B had not seen, and prunes it there. E has
+/// no snapshot, and its records reach past the horizon (B's own), so the
+/// lowest horizon was E's nothing: B was never asked whether its log held
+/// what the snapshot does, fetched on from above the horizon, and A's
+/// change was gone for it for good.
+#[tokio::test]
+async fn a_change_compacted_away_on_the_common_copy_still_reaches_a_device_on_more_copies() {
+    let (d, e) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = Device::new(Uuid::new_v4(), None, &[d.path()]);
+    let vault_id = a.state.sessions.lock().unwrap()[&a.silo.id].vault_id;
+    let mut b = Device::new(vault_id, Some(&a), &[d.path(), e.path()]);
+    a.folder("Start");
+    a.pass().await;
+    b.pass().await;
+
+    // A's change, not sent yet.
+    a.folder("FromA");
+    let horizon = a.with(|_, conn| silentsilo_vfs::highest_applied_lamport(conn).unwrap());
+    // B writes past it on both its copies, not having seen it.
+    for i in 0..10 {
+        b.folder(&format!("b{i}"));
+    }
+    b.pass().await;
+    // A sends it, takes B's, writes on, and compacts over its change.
+    a.pass().await;
+    a.folder("Tail");
+    a.pass().await;
+    let snapshot = a.with(|_, conn| silentsilo_vfs::capture_at(conn, vault_id, horizon).unwrap());
+    let dek = a.state.sessions.lock().unwrap()[&a.silo.id].dek.clone();
+    let store = silentsilo_store::FolderStore::new(d.path().to_path_buf());
+    silentsilo_sync::publish_compaction(&store, &dek, &snapshot, true)
+        .await
+        .unwrap();
+
+    settle_rebuilding(&mut b).await;
+    let names: Vec<String> = b.with(|vfs, _| {
+        vfs.list_all_folders()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect()
+    });
+    assert!(names.contains(&"FromA".to_string()), "{names:?}");
+}
+
 #[tokio::test]
 async fn a_file_added_on_one_copy_reaches_the_other_in_the_bridges_next_pass() {
     let (d, e) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

@@ -17,6 +17,11 @@ in the trash. `SNAPSHOT_VERSION` stays 1; earlier releases ignore the field
 
 ### Fixed
 
+- With devices on different copies, a change a device sent just before
+  compacting the copy they share was lost for good on a device that also
+  wrote to a copy with no snapshot: that copy held the lowest horizon at
+  zero, so the device never compared its log with the snapshot. The check
+  now runs when any copy's horizon is above the device's base.
 - A folder or file made offline inside a folder someone else trashed, then
   rescued by that person's purge, stayed in the trash on a device rebuilt
   from a snapshot and came out of it everywhere else; emptying the trash on

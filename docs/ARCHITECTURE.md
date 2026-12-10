@@ -635,7 +635,13 @@ sent them. A device whose mark is above the horizon then never fetches them
 and never counts as behind. So once per new horizon each device replays its
 own log to that horizon (`vfs::state_at`) and holds it against the snapshot
 (`vfs::holds_more`): anything the snapshot has that it lacks, or has
-differently, sends it to rebuild. Only that direction counts, so a snapshot
+differently, sends it to rebuild. That check runs when any copy's horizon
+is above this device's base, not only the lowest: with devices on
+different copies, a copy with no snapshot holds the lowest horizon at zero
+because its own devices' records reach past the others' horizon, yet it
+never had what a device writing only to the compacted copy sent just before
+compacting (core 1.15.0; before, such a change was lost for good on the
+device that wrote to both). Only that direction counts, so a snapshot
 short of state, as 1.6.1 published after a rebuild, is not rebuilt from. The
 horizon that agreed is kept as `snapshot_checked_through`. When no target answers, the pass marks each
 one failed and backs off instead of stopping with an error.
