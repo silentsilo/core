@@ -2956,6 +2956,16 @@ fn trash_events_of(
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
 }
 
+/// When `target` went to the trash by records of its own, not counting
+/// what the folders above it did. `None` when its own records leave it out.
+pub(crate) fn own_trash_at(
+    conn: &Connection,
+    target: &str,
+    is_folder: bool,
+) -> CoreResult<Option<i64>> {
+    Ok(fold_trash(trash_events_of(conn, target, is_folder)?).0)
+}
+
 /// A folder and every folder above it, nearest first.
 fn folder_chain(conn: &Connection, folder_id: &str) -> CoreResult<Vec<String>> {
     let mut out = Vec::new();
@@ -3927,7 +3937,7 @@ pub fn emit(conn: &Connection, op: VaultOp) -> CoreResult<(OpRecord, ApplyOutcom
             Uuid::new_v4(),
             next_lamport(conn)?,
             me,
-            chrono::Utc::now().timestamp(),
+            silentsilo_core::clock::unix_secs(),
             seq,
             prev,
             op,
@@ -3956,10 +3966,49 @@ pub fn chain_tip(conn: &Connection, device_id: Uuid) -> CoreResult<(u64, Option<
         .map_err(|e| CoreError::Database(e.to_string()))?;
 
     let Some(payload) = payload else {
-        return Ok((0, None));
+        return kept_tip(conn, device_id);
     };
     let last = OpRecord::from_bytes(payload.as_bytes())?;
     Ok((last.seq.saturating_add(1), Some(last.fingerprint()?)))
+}
+
+fn chain_tip_key(device_id: Uuid) -> String {
+    format!("chain_tip:{device_id}")
+}
+
+/// The tip [`keep_own_chain_tip`] noted, or `(0, None)`.
+fn kept_tip(conn: &Connection, device_id: Uuid) -> CoreResult<(u64, Option<String>)> {
+    let kept: Option<String> = conn
+        .query_row(
+            "SELECT value FROM vault_meta WHERE key = ?1",
+            [chain_tip_key(device_id)],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| CoreError::Database(e.to_string()))?;
+    let parsed = kept.as_deref().and_then(|v| {
+        let (seq, prev) = v.split_once(' ')?;
+        Some((seq.parse().ok()?, Some(prev.to_string())))
+    });
+    Ok(parsed.unwrap_or((0, None)))
+}
+
+/// Notes where this device's own chain ends, before a compaction prunes
+/// its records. Without it a device whose whole chain went started again
+/// at 0 under the same id, and every device still holding the old records
+/// saw two records at one position.
+pub(crate) fn keep_own_chain_tip(conn: &Connection) -> CoreResult<()> {
+    let me = device_id(conn)?;
+    let (next, prev) = chain_tip(conn, me)?;
+    if let Some(prev) = prev {
+        conn.execute(
+            "INSERT INTO vault_meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![chain_tip_key(me), format!("{next} {prev}")],
+        )
+        .map_err(|e| CoreError::Database(e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Holes inside the chains of `devices`, as this device's log holds them:
@@ -4601,6 +4650,46 @@ pub(crate) mod tests {
 
         replay(conn, vec![hidden]).unwrap();
         assert!(chain_holes(conn, &[other]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_compaction_that_takes_a_devices_whole_chain_leaves_it_continuing() {
+        // Found by the soak: once a compaction pruned every record of its
+        // own, a device started its chain again at 0 under the same id, and
+        // every device still holding the old records reported holes.
+        let device = Device::new();
+        let conn = &device.session.conn;
+        let vfs = Vfs::new(&device.session);
+        let root = device.root();
+        for name in ["a", "b", "c"] {
+            vfs.create_folder(root, name).unwrap();
+        }
+        let me = device_id(conn).unwrap();
+        let (next, prev) = chain_tip(conn, me).unwrap();
+        assert!(next > 0);
+
+        conn.execute("UPDATE oplog SET pushed = 1", []).unwrap();
+        crate::snapshot::prune_to(conn, i64::MAX as u64).unwrap();
+        let own: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM oplog WHERE device_id = ?1",
+                [me.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(own, 0, "the whole chain was pruned");
+
+        vfs.create_folder(root, "d").unwrap();
+        let payload: String = conn
+            .query_row(
+                "SELECT payload FROM oplog WHERE device_id = ?1",
+                [me.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let record = OpRecord::from_bytes(payload.as_bytes()).unwrap();
+        assert_eq!(record.seq, next, "the chain goes on where it was");
+        assert_eq!(record.prev, prev, "and names the last record before it");
     }
 
     #[test]
@@ -6737,6 +6826,175 @@ pub(crate) mod tests {
                 kept_row(s.file, &edit, "x (conflicted copy 2023-11-14).txt", blob),
                 format!("folder / {} deleted=false", s.root),
             ]
+        );
+    }
+
+    /// B trashes Temp; A, not having seen that, makes something inside it;
+    /// B empties the trash without knowing. What A made is kept at the top,
+    /// out of the trash, in every order. Found by the soak: sorted, the
+    /// rescue kept the trash Temp passed down, while a device that got A's
+    /// record after the purge made it at the top untrashed, and the two never
+    /// agreed (and emptying the trash on the first took it from the second).
+    fn trashed_temp() -> (Uuid, Uuid, Uuid, Uuid, Uuid, Vec<OpRecord>) {
+        let vault = Uuid::new_v4();
+        let root = crate::schema::root_folder_id_for(vault);
+        let (a, b, temp) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let prefix = vec![
+            by(b, 1, new_folder(temp, root, "Temp")),
+            by(b, 2, VaultOp::TrashFolder { id: temp }),
+        ];
+        (vault, root, a, b, temp, prefix)
+    }
+
+    #[test]
+    fn a_folder_made_in_a_trashed_folder_is_kept_out_of_the_trash_in_every_order() {
+        let (vault, root, a, b, temp, prefix) = trashed_temp();
+        let inner = Uuid::new_v4();
+        let made = by(a, 3, new_folder(inner, temp, "Inner"));
+        let purge = by(
+            b,
+            4,
+            VaultOp::Purge {
+                folder_ids: vec![temp],
+                file_ids: vec![],
+            },
+        );
+        let tree = same_in_every_order(vault, &prefix, &[made, purge]);
+        assert_eq!(
+            tree,
+            vec![
+                format!("folder / {root} deleted=false"),
+                format!("folder /Inner {inner} deleted=false"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_added_to_a_trashed_folder_is_kept_out_of_the_trash_in_every_order() {
+        let (vault, root, a, b, temp, prefix) = trashed_temp();
+        let (file, blob) = (Uuid::new_v4(), Uuid::new_v4());
+        let added_late = by(a, 3, added(file, temp, "y.txt", blob));
+        let purge = by(
+            b,
+            4,
+            VaultOp::Purge {
+                folder_ids: vec![temp],
+                file_ids: vec![],
+            },
+        );
+        let tree = same_in_every_order(vault, &prefix, &[added_late, purge]);
+        assert!(
+            tree.iter()
+                .any(|row| row.starts_with(&format!("file /::y.txt {file} "))
+                    && row.ends_with("deleted=false")),
+            "{tree:#?}"
+        );
+        assert!(tree.contains(&format!("folder / {root} deleted=false")));
+    }
+
+    /// Replays `records` whole, and again from a snapshot taken at
+    /// `horizon` (sent through JSON, as storage holds it) plus what is above
+    /// it: both must show the same tree.
+    fn through_a_snapshot(vault: Uuid, records: &[OpRecord], horizon: u64) -> Vec<String> {
+        let full = bare_device(vault);
+        replay(&full, records.to_vec()).unwrap();
+        let taken = crate::snapshot::capture_at(&full, vault, horizon).unwrap();
+        let stored: crate::Snapshot =
+            serde_json::from_slice(&serde_json::to_vec(&taken).unwrap()).unwrap();
+        let rebuilt = bare_device(vault);
+        crate::snapshot::restore(&rebuilt, &stored).unwrap();
+        let above: Vec<OpRecord> = records
+            .iter()
+            .filter(|r| r.lamport > horizon)
+            .cloned()
+            .collect();
+        replay(&rebuilt, above).unwrap();
+        assert_eq!(
+            tree(&rebuilt),
+            tree(&full),
+            "through a snapshot at {horizon}"
+        );
+        tree(&full)
+    }
+
+    #[test]
+    fn a_rescue_after_a_snapshot_takes_out_of_the_trash_what_the_purged_folder_put_in() {
+        // The soak's case: the snapshot fell between the folder made in the
+        // trashed folder and the purge. Restored, the inner folder's trash
+        // read as its own, and the rescue left it there.
+        let (vault, root, a, b, temp, mut records) = trashed_temp();
+        let inner = Uuid::new_v4();
+        records.push(by(a, 3, new_folder(inner, temp, "Inner")));
+        records.push(by(
+            b,
+            4,
+            VaultOp::Purge {
+                folder_ids: vec![temp],
+                file_ids: vec![],
+            },
+        ));
+        records.push(by(b, 5, new_folder(Uuid::new_v4(), root, "After")));
+        let tree = through_a_snapshot(vault, &records, 3);
+        assert!(
+            tree.contains(&format!("folder /Inner {inner} deleted=false")),
+            "{tree:#?}"
+        );
+    }
+
+    #[test]
+    fn a_rescue_after_a_snapshot_leaves_in_the_trash_what_was_trashed_on_its_own() {
+        let (vault, root, a, b, temp, mut records) = trashed_temp();
+        let inner = Uuid::new_v4();
+        let (file, blob) = (Uuid::new_v4(), Uuid::new_v4());
+        records.push(by(a, 3, new_folder(inner, temp, "Inner")));
+        records.push(by(a, 4, added(file, inner, "y.txt", blob)));
+        records.push(by(a, 5, VaultOp::TrashFile { id: file }));
+        records.push(by(
+            b,
+            6,
+            VaultOp::Purge {
+                folder_ids: vec![temp],
+                file_ids: vec![],
+            },
+        ));
+        records.push(by(b, 7, new_folder(Uuid::new_v4(), root, "After")));
+        let tree = through_a_snapshot(vault, &records, 5);
+        assert!(
+            tree.contains(&format!("folder /Inner {inner} deleted=false")),
+            "{tree:#?}"
+        );
+        assert!(
+            tree.iter()
+                .any(|row| row.contains(&file.to_string()) && row.ends_with("deleted=true")),
+            "{tree:#?}"
+        );
+    }
+
+    #[test]
+    fn what_was_trashed_on_its_own_stays_in_the_trash_when_rescued() {
+        let (vault, _root, a, b, temp, mut prefix) = trashed_temp();
+        let inner = Uuid::new_v4();
+        let (file, blob) = (Uuid::new_v4(), Uuid::new_v4());
+        prefix.push(by(a, 3, new_folder(inner, temp, "Inner")));
+        prefix.push(by(a, 4, added(file, inner, "y.txt", blob)));
+        let own_trash = by(a, 5, VaultOp::TrashFile { id: file });
+        let purge = by(
+            b,
+            6,
+            VaultOp::Purge {
+                folder_ids: vec![temp],
+                file_ids: vec![],
+            },
+        );
+        let tree = same_in_every_order(vault, &prefix, &[own_trash, purge]);
+        assert!(
+            tree.contains(&format!("folder /Inner {inner} deleted=false")),
+            "{tree:#?}"
+        );
+        assert!(
+            tree.iter()
+                .any(|row| row.contains(&file.to_string()) && row.ends_with("deleted=true")),
+            "{tree:#?}"
         );
     }
 

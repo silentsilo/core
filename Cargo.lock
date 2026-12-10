@@ -4850,6 +4850,7 @@ dependencies = [
  "serde",
  "serde_json",
  "silentsilo-app 1.14.1",
+ "silentsilo-core 1.14.1",
  "silentsilo-store 1.14.1",
  "silentsilo-sync 1.14.1",
  "silentsilo-vault 1.14.1",

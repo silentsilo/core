@@ -138,6 +138,27 @@ pub struct Snapshot {
     /// none of it.
     #[serde(default, skip_serializing_if = "PurgeMemory::is_empty")]
     pub purged: PurgeMemory,
+    /// Which trashed rows are in the trash by a record of their own, and
+    /// since when; the others are there only because a folder above them
+    /// is. A row reads that from the record set, and a snapshot that kept
+    /// only `deleted_at` lost it: restored, everything trashed counted as
+    /// trashed on its own, so what a purge rescued from a trashed folder
+    /// stayed in the trash after a snapshot and left it without one.
+    /// Written whenever a row is in the trash, left out otherwise, so a
+    /// snapshot with nothing in the trash is the bytes it always was.
+    /// Absent (a snapshot from core 1.14.1 or earlier), every trashed row
+    /// counts as its own, as it did. Ignored by those releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_trash: Option<Vec<OwnTrashRow>>,
+}
+
+/// A row in the trash by a record of its own: `own_trash` in [`Snapshot`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnTrashRow {
+    pub id: Uuid,
+    pub is_folder: bool,
+    /// When it went, as the row's own records fold it.
+    pub at: i64,
 }
 
 /// The purge bookkeeping a replay reads, as `oplog` keeps it. Versions and
@@ -428,14 +449,45 @@ fn dump(conn: &Connection, vault_id: Uuid, horizon: u64) -> CoreResult<Snapshot>
         version: SNAPSHOT_VERSION,
         vault_id,
         horizon,
-        captured_at: chrono::Utc::now().timestamp(),
+        captured_at: silentsilo_core::clock::unix_secs(),
         folders: read_folders(conn)?,
         files: read_files(conn)?,
         passwords: read_passwords(conn)?,
         name_claims: read_name_claims(conn)?,
         device_labels: read_device_labels(conn)?,
         purged: read_purge_memory(conn)?,
+        own_trash: read_own_trash(conn)?,
     })
+}
+
+/// The `own_trash` of a snapshot: `None` when nothing is in the trash.
+fn read_own_trash(conn: &Connection) -> CoreResult<Option<Vec<OwnTrashRow>>> {
+    let trashed: Vec<(String, bool)> = conn
+        .prepare(
+            "SELECT id, 1 FROM folders WHERE deleted_at IS NOT NULL
+             UNION ALL
+             SELECT id, 0 FROM files WHERE deleted_at IS NOT NULL",
+        )
+        .map_err(db)?
+        .query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)))
+        .map_err(db)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db)?;
+    if trashed.is_empty() {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for (id, is_folder) in trashed {
+        if let Some(at) = crate::oplog::own_trash_at(conn, &id, is_folder)? {
+            out.push(OwnTrashRow {
+                id: Uuid::parse_str(&id).map_err(|e| CoreError::Database(e.to_string()))?,
+                is_folder,
+                at,
+            });
+        }
+    }
+    out.sort_by_key(|row| (row.is_folder, row.id));
+    Ok(Some(out))
 }
 
 fn read_purge_memory(conn: &Connection) -> CoreResult<PurgeMemory> {
@@ -727,17 +779,34 @@ pub fn restore(conn: &Connection, snapshot: &Snapshot) -> CoreResult<()> {
     }
 
     // A snapshot says what was in the trash, not which records put it
-    // there. Each trashed row stands in as one trash record of its own,
+    // there. Each row trashed on its own stands in as one trash record,
     // before anything the log still holds, so later records fold onto the
-    // same state a device that kept the whole log reaches.
-    conn.execute(
-        "INSERT OR IGNORE INTO trash_events(op_id, target, is_folder, trash, lamport, device_id, at)
-         SELECT 'snapshot:' || id, id, 1, 1, 0, '', deleted_at FROM folders WHERE deleted_at IS NOT NULL
-         UNION ALL
-         SELECT 'snapshot:' || id, id, 0, 1, 0, '', deleted_at FROM files WHERE deleted_at IS NOT NULL",
-        [],
-    )
-    .map_err(db)?;
+    // same state a device that kept the whole log reaches. A row trashed
+    // only by a folder above it gets none: the folder's carries it, and a
+    // rescue that takes it from under that folder takes it out of the trash.
+    match &snapshot.own_trash {
+        Some(rows) => {
+            for row in rows {
+                conn.execute(
+                    "INSERT OR IGNORE INTO trash_events(op_id, target, is_folder, trash, lamport, device_id, at)
+                     VALUES ('snapshot:' || ?1, ?1, ?2, 1, 0, '', ?3)",
+                    params![row.id.to_string(), row.is_folder as i64, row.at],
+                )
+                .map_err(db)?;
+            }
+        }
+        // From core 1.14.1 or earlier: every trashed row, as then.
+        None => {
+            conn.execute(
+                "INSERT OR IGNORE INTO trash_events(op_id, target, is_folder, trash, lamport, device_id, at)
+                 SELECT 'snapshot:' || id, id, 1, 1, 0, '', deleted_at FROM folders WHERE deleted_at IS NOT NULL
+                 UNION ALL
+                 SELECT 'snapshot:' || id, id, 0, 1, 0, '', deleted_at FROM files WHERE deleted_at IS NOT NULL",
+                [],
+            )
+            .map_err(db)?;
+        }
+    }
 
     for row in &snapshot.device_labels {
         conn.execute(
@@ -967,6 +1036,7 @@ pub fn prune_to(conn: &Connection, horizon: u64) -> CoreResult<PruneReport> {
         )
         .map_err(db)?;
 
+    crate::oplog::keep_own_chain_tip(conn)?;
     let dropped = conn
         .execute(
             "DELETE FROM oplog WHERE lamport <= ?1 AND pushed = 1",
@@ -1028,6 +1098,7 @@ pub fn compact_covered(conn: &mut Connection, snapshot: &Snapshot) -> CoreResult
     let tx = conn.transaction().map_err(db)?;
     init_base(&tx).map_err(db)?;
     write_base(&tx, snapshot)?;
+    crate::oplog::keep_own_chain_tip(&tx)?;
     let dropped = tx
         .execute(
             "DELETE FROM oplog WHERE lamport <= ?1",

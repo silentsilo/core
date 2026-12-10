@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 silentsilo-app = { workspace = true }
+# The simulated clock: months of graces in hours.
+silentsilo-core = { workspace = true, features = ["sim-clock"] }
 silentsilo-store = { workspace = true }
 silentsilo-sync = { workspace = true }
 silentsilo-vault = { workspace = true }

@@ -7,8 +7,20 @@
 //! ```text
 //! silentsilo-soak run --work D:\soak [--storage storage.json] [--devices 3]
 //!                     [--hours 48] [--kill-every 300] [--check-every 3600]
-//!                     [--min-free-gb 20]
+//!                     [--min-free-gb 20] [--sim-days 90] [--day-every 600]
 //! ```
+//!
+//! With `--sim-days`, every device runs on a simulated clock that moves a day
+//! ahead every `--day-every` seconds, so the 30-day graces, the daily sweeps
+//! and the earlier versions they keep run their course in hours. The run is
+//! one of several segments: stopped at any moment (`--hours`, Ctrl+C, the
+//! machine off), the same command resumes it from `progress.json`, after a
+//! full check of what the stop left. It ends once the clock reaches
+//! `--sim-days` and the final check passes, with `COMPLETE` in `report.log`.
+//!
+//! Besides what survives, every check asks each file's newest earlier
+//! versions, as many as the smallest count the silo was ever set to keep, to
+//! open: an earlier version the sweep let go before its time is a failure.
 //!
 //! Without `--storage` the silo backs up to a folder under `--work`. With it,
 //! to the targets in that file, a JSON list of storage settings as the app
@@ -42,6 +54,18 @@ use silentsilo_vfs::Vfs;
 use uuid::Uuid;
 
 const KEY_ID: &str = "50a4";
+/// The simulated clock's offset in seconds, read by every device.
+const CLOCK_FILE: &str = "clock.txt";
+/// Where a run stands, so a later segment resumes it.
+const PROGRESS_FILE: &str = "progress.json";
+const DAY: u64 = 86_400;
+/// When each blob in storage was first seen unreferenced, in simulated
+/// seconds: the sweep has to delete it once the grace is over.
+const UNREFERENCED_FILE: &str = "unreferenced.json";
+/// The sweep's grace, and the slack given past it: a day until a device's
+/// sweep first sees the blob, two for the sweep clock's own limit.
+const GRACE_DAYS: i64 = 30;
+const SLACK_DAYS: i64 = 3;
 const WRAP: [u8; 32] = [0x5a; 32];
 
 // ── Arguments ───────────────────────────────────────────────────────
@@ -58,6 +82,9 @@ struct Args {
     n: usize,
     out: bool,
     name: String,
+    sim_days: u64,
+    day_every: u64,
+    keep: usize,
 }
 
 fn args() -> Args {
@@ -74,6 +101,9 @@ fn args() -> Args {
         n: 0,
         out: false,
         name: String::new(),
+        sim_days: 0,
+        day_every: 600,
+        keep: silentsilo_vfs::versions::VERSIONS_KEPT,
     };
     while let Some(flag) = raw.next() {
         let mut value = || raw.next().unwrap_or_else(|| panic!("{flag} needs a value"));
@@ -88,6 +118,9 @@ fn args() -> Args {
             "--n" => args.n = value().parse().expect("a number"),
             "--compact" => args.out = true,
             "--name" => args.name = value(),
+            "--sim-days" => args.sim_days = value().parse().expect("a number of days"),
+            "--day-every" => args.day_every = value().parse().expect("seconds"),
+            "--keep" => args.keep = value().parse().expect("a number"),
             other => panic!("unknown argument {other}"),
         }
     }
@@ -102,6 +135,7 @@ fn main() {
         "device" => device(&args, Mode::Work),
         "settle" => device(&args, Mode::Settle { compact: args.out }),
         "inspect" => device(&args, Mode::Inspect),
+        "rederive" => device(&args, Mode::Rederive),
         _ => {
             eprintln!("usage: silentsilo-soak run --work <dir> [--storage <file>] [--devices 3]");
             std::process::exit(2);
@@ -160,6 +194,64 @@ fn key() -> DeviceKey {
 
 // ── The supervisor ──────────────────────────────────────────────────
 
+/// What earlier segments of this run did.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Progress {
+    /// The simulated clock's offset, in seconds.
+    sim_secs: u64,
+    /// Real time spent running, all segments together.
+    real_secs: f64,
+    checks: u64,
+    kills: u64,
+    segments: u64,
+    complete: bool,
+}
+
+fn load_progress(work: &Path) -> Progress {
+    std::fs::read(work.join(PROGRESS_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Written whole and renamed into place, so a stop mid-write loses nothing.
+fn save_atomically(path: &Path, bytes: &[u8]) {
+    let part = path.with_extension("part");
+    std::fs::write(&part, bytes).unwrap();
+    std::fs::rename(&part, path).unwrap();
+}
+
+fn save_progress(work: &Path, progress: &Progress) {
+    save_atomically(
+        &work.join(PROGRESS_FILE),
+        &serde_json::to_vec_pretty(progress).unwrap(),
+    );
+}
+
+fn set_clock(work: &Path, sim_secs: u64) {
+    save_atomically(&work.join(CLOCK_FILE), sim_secs.to_string().as_bytes());
+}
+
+fn real_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The simulated time now, in Unix seconds, as the devices see it.
+fn sim_now(work: &Path) -> i64 {
+    let offset: i64 = std::fs::read_to_string(work.join(CLOCK_FILE))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let real = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    real + offset
+}
+
 fn report(work: &Path, line: &str) {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -186,6 +278,7 @@ fn spawn(work: &Path, command: &str, n: usize, extra: &[&str]) -> Child {
         .arg(work)
         .args(["--n", &n.to_string()])
         .args(extra)
+        .env("SILENTSILO_SIM_CLOCK", work.join(CLOCK_FILE))
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .spawn()
@@ -213,8 +306,59 @@ fn supervise(args: &Args) {
         report(work, &format!("new silo {}", silo.vault_id));
     }
 
+    let mut progress = load_progress(work);
+    if progress.complete {
+        report(
+            work,
+            "this run is COMPLETE; start a new one in another --work folder",
+        );
+        return;
+    }
+    progress.segments += 1;
+    set_clock(work, progress.sim_secs);
+    let mut checks = progress.checks;
+    let mut kills = progress.kills;
+    let target = args.sim_days * DAY;
+    if progress.segments > 1 {
+        // Whatever stopped the last segment (a kill, the machine off) left
+        // the devices mid-step: everything must still add up before more.
+        report(
+            work,
+            &format!(
+                "segment {} resumes on day {}",
+                progress.segments,
+                progress.sim_secs / DAY
+            ),
+        );
+        checks += 1;
+        match check(work, args.devices, None) {
+            Ok(summary) => report(work, &format!("check {checks} (resume) passed: {summary}")),
+            Err(why) => {
+                report(work, &format!("check {checks} (resume) FAILED: {why}"));
+                std::process::exit(1);
+            }
+        }
+    } else {
+        report(
+            work,
+            &format!(
+                "segment 1, {} devices{}",
+                args.devices,
+                if target > 0 {
+                    format!(
+                        ", to day {} at a day every {}s",
+                        args.sim_days, args.day_every
+                    )
+                } else {
+                    String::new()
+                }
+            ),
+        );
+    }
+
     let mut rng = Rng::seeded();
     let started = Instant::now();
+    let real_before = progress.real_secs;
     let end = Duration::from_secs_f64(args.hours * 3600.0);
     let mut children: Vec<Option<Child>> = (0..args.devices).map(|_| None).collect();
     let mut asleep_until: Vec<Instant> = vec![Instant::now(); args.devices];
@@ -225,11 +369,11 @@ fn supervise(args: &Args) {
     }
     let mut next_kill = Instant::now() + Duration::from_secs(rng.below(args.kill_every) + 1);
     let mut next_check = Instant::now() + Duration::from_secs(args.check_every);
-    let mut checks = 0;
-    let mut kills = 0;
+    let mut next_day = Instant::now() + Duration::from_secs(args.day_every);
     let mut next_space = Instant::now();
+    let mut reached = target > 0 && progress.sim_secs >= target;
 
-    while started.elapsed() < end {
+    while !reached && started.elapsed() < end {
         if Instant::now() >= next_space {
             if let Some(free) = free_bytes(work)
                 && free < args.min_free_gb * 1_000_000_000
@@ -244,7 +388,19 @@ fn supervise(args: &Args) {
                 );
                 break;
             }
+            progress.real_secs = real_before + started.elapsed().as_secs_f64();
+            progress.checks = checks;
+            progress.kills = kills;
+            save_progress(work, &progress);
             next_space = Instant::now() + Duration::from_secs(60);
+        }
+        if target > 0 && Instant::now() >= next_day {
+            progress.sim_secs += DAY;
+            set_clock(work, progress.sim_secs);
+            save_progress(work, &progress);
+            report(work, &format!("day {}", progress.sim_secs / DAY));
+            reached = progress.sim_secs >= target;
+            next_day = Instant::now() + Duration::from_secs(args.day_every);
         }
         for (n, child) in children.iter_mut().enumerate() {
             if child.is_none() && Instant::now() >= asleep_until[n] {
@@ -279,7 +435,8 @@ fn supervise(args: &Args) {
                 }
             }
             checks += 1;
-            let left_out = (checks % 3 == 0 && args.devices > 1).then_some(args.devices - 1);
+            let left_out =
+                (checks.is_multiple_of(3) && args.devices > 1).then_some(args.devices - 1);
             match check(work, args.devices, left_out) {
                 Ok(summary) => report(work, &format!("check {checks} passed: {summary}")),
                 Err(why) => {
@@ -296,15 +453,41 @@ fn supervise(args: &Args) {
         let _ = child.kill();
         let _ = child.wait();
     }
+    checks += 1;
     match check(work, args.devices, None) {
         Ok(summary) => report(
             work,
-            &format!("final check passed after {kills} kills: {summary}"),
+            &format!("check {checks} (end of segment) passed: {summary}"),
         ),
         Err(why) => {
-            report(work, &format!("final check FAILED: {why}"));
+            report(
+                work,
+                &format!("check {checks} (end of segment) FAILED: {why}"),
+            );
             std::process::exit(1);
         }
+    }
+    progress.real_secs = real_before + started.elapsed().as_secs_f64();
+    progress.checks = checks;
+    progress.kills = kills;
+    progress.complete = reached;
+    save_progress(work, &progress);
+    let total = format!(
+        "day {}, {:.1} h over {} segments, {kills} kills, {checks} checks",
+        progress.sim_secs / DAY,
+        progress.real_secs / 3600.0,
+        progress.segments
+    );
+    if reached {
+        report(work, &format!("COMPLETE: {total}"));
+    } else {
+        report(
+            work,
+            &format!(
+                "segment {} ended at {total}; the same command resumes it",
+                progress.segments
+            ),
+        );
     }
 }
 
@@ -345,9 +528,30 @@ fn free_bytes(path: &Path) -> Option<u64> {
 /// Syncs every device until a round moves nothing, compacting first when
 /// one is left out, then compares what each shows and what the ledgers say.
 fn check(work: &Path, devices: usize, left_out: Option<usize>) -> Result<String, String> {
+    // The fewest earlier versions the silo was ever set to keep: the ones
+    // past it may have gone after a lower count, and rightly.
+    let keep = (0..devices)
+        .filter_map(|n| {
+            std::fs::read_to_string(work.join(format!("dev-{n}")).join("ledger.jsonl")).ok()
+        })
+        .flat_map(|raw| {
+            raw.lines()
+                .filter_map(|l| match serde_json::from_str::<Ledger>(l) {
+                    Ok(Ledger::Keep { n }) => Some(n),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .chain([silentsilo_vfs::versions::VERSIONS_KEPT])
+        .min()
+        .unwrap_or(silentsilo_vfs::versions::VERSIONS_KEPT)
+        .to_string();
     let settle = |n: usize, compact: bool| -> Result<Picture, String> {
-        let extra: &[&str] = if compact { &["--compact"] } else { &[] };
-        let status = spawn(work, "settle", n, extra)
+        let mut extra = vec!["--keep", keep.as_str()];
+        if compact {
+            extra.push("--compact");
+        }
+        let status = spawn(work, "settle", n, &extra)
             .wait()
             .map_err(|e| e.to_string())?;
         if !status.success() {
@@ -400,7 +604,7 @@ fn check(work: &Path, devices: usize, left_out: Option<usize>) -> Result<String,
                 Ledger::Added { hash } if !left => {
                     added.insert(hash);
                 }
-                Ledger::Added { .. } => {}
+                Ledger::Added { .. } | Ledger::Keep { .. } => {}
                 Ledger::MayRemove { hashes } => may_go.extend(hashes),
             }
         }
@@ -411,15 +615,100 @@ fn check(work: &Path, devices: usize, left_out: Option<usize>) -> Result<String,
         .filter(|h| !present.contains(h) && !may_go.contains(*h))
         .collect();
     if !lost.is_empty() {
-        return Err(format!("content lost: {lost:?}"));
+        let kept: HashSet<&String> = first.versions.iter().map(|v| &v.hash).collect();
+        let as_versions = lost.iter().filter(|h| kept.contains(**h)).count();
+        return Err(format!(
+            "content lost: {lost:?} ({as_versions} of them are among the earlier versions)"
+        ));
+    }
+
+    // Earlier versions: on every copy two days after they were replaced,
+    // unless the device that replaced them was left out of this check (it
+    // alone may hold them). The newest of each file has to open.
+    let settled: HashSet<Uuid> = pictures.iter().filter_map(|p| p.me).collect();
+    let now = sim_now(work);
+    let mut versions = 0;
+    for v in &first.versions {
+        versions += 1;
+        if !settled.contains(&v.replaced_by) {
+            continue;
+        }
+        if now - v.replaced_at > 2 * DAY as i64 && !v.on_every_copy {
+            return Err(format!(
+                "earlier version {} of file {} is not on every copy {} days after it was replaced",
+                v.blob,
+                v.file,
+                (now - v.replaced_at) / DAY as i64
+            ));
+        }
+    }
+    let leaked = sweep_check(work, &pictures, now)?;
+    for (p, n) in pictures.iter().zip(&everyone) {
+        if !p.unopened_versions.is_empty() {
+            return Err(format!(
+                "device {n} cannot open earlier versions {:?}",
+                p.unopened_versions
+            ));
+        }
     }
     Ok(format!(
-        "{} devices agree on {} files, {} added in all, {} left out",
+        "{} devices agree on {} files, {} added in all, {versions} earlier versions kept (keep {keep}), {leaked} unreferenced blobs in their grace, {} left out, day {}",
         everyone.len(),
         first.files.len(),
         added.len(),
-        left_out.map_or("none".to_string(), |n| format!("device {n}"))
+        left_out.map_or("none".to_string(), |n| format!("device {n}")),
+        (now as u64).saturating_sub(real_secs()) / DAY,
     ))
+}
+
+/// Blobs in storage that no settled device references must be gone once
+/// the grace is over: a sweep that never deletes fills the copy for good.
+/// Reads folder copies only, the one kind the supervisor can list itself.
+/// Answers how many unreferenced blobs are still within their grace.
+fn sweep_check(work: &Path, pictures: &[Picture], now: i64) -> Result<usize, String> {
+    let referenced: HashSet<Uuid> = pictures
+        .iter()
+        .flat_map(|p| p.referenced.iter().copied())
+        .collect();
+    let mut first_seen: std::collections::BTreeMap<Uuid, i64> =
+        std::fs::read(work.join(UNREFERENCED_FILE))
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default();
+    let mut present = HashSet::new();
+    for target in load_silo(work).targets {
+        let StoreConfig::Folder { path } = target else {
+            continue;
+        };
+        let Ok(entries) = std::fs::read_dir(path.join("blobs")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(id) = name
+                .strip_suffix(".sslo")
+                .and_then(|s| Uuid::parse_str(s).ok())
+            {
+                present.insert(id);
+            }
+        }
+    }
+    first_seen.retain(|id, _| present.contains(id) && !referenced.contains(id));
+    for id in present.iter().filter(|id| !referenced.contains(id)) {
+        first_seen.entry(*id).or_insert(now);
+    }
+    save_atomically(
+        &work.join(UNREFERENCED_FILE),
+        &serde_json::to_vec(&first_seen).unwrap(),
+    );
+    let limit = (GRACE_DAYS + SLACK_DAYS) * DAY as i64;
+    if let Some((id, since)) = first_seen.iter().find(|(_, since)| now - **since > limit) {
+        return Err(format!(
+            "blob {id} is still in storage {} days after it was first seen unreferenced",
+            (now - since) / DAY as i64
+        ));
+    }
+    Ok(first_seen.len())
 }
 
 // ── A device ────────────────────────────────────────────────────────
@@ -431,6 +720,10 @@ enum Mode {
     },
     /// Prints the rows and records behind files named `--name`.
     Inspect,
+    /// Derives the state again from the base and the log, and writes the
+    /// picture that gives to `rederived.json`: a picture that differs from
+    /// the settled one is state the log does not explain.
+    Rederive,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -440,6 +733,8 @@ enum Ledger {
     Added { hash: String },
     /// Written before a purge or an add over a name: what it may take.
     MayRemove { hashes: Vec<String> },
+    /// The silo was set to keep this many earlier versions.
+    Keep { n: usize },
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -451,6 +746,31 @@ struct Picture {
     /// Every content hash held, trash included.
     hashes: BTreeSet<String>,
     unopened: Vec<String>,
+    /// This device's id.
+    #[serde(default)]
+    me: Option<Uuid>,
+    /// Each live file's newest earlier versions, as many as kept.
+    #[serde(default)]
+    versions: Vec<VersionSeen>,
+    /// The newest earlier version of a file that would not decrypt.
+    #[serde(default)]
+    unopened_versions: Vec<String>,
+    /// Every blob this device still needs: content, trash, attachments.
+    #[serde(default)]
+    referenced: BTreeSet<Uuid>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct VersionSeen {
+    file: Uuid,
+    blob: Uuid,
+    #[serde(default)]
+    hash: String,
+    /// When the content after it was written, by its writer's clock.
+    replaced_at: i64,
+    /// The device that wrote the content after it.
+    replaced_by: Uuid,
+    on_every_copy: bool,
 }
 
 struct Dev {
@@ -479,8 +799,26 @@ fn device(args: &Args, mode: Mode) {
         let dev = Dev::open(args.n, dir, silo).await;
         match mode {
             Mode::Work => dev.work(args.n).await,
-            Mode::Settle { compact } => dev.settle(compact).await,
+            Mode::Settle { compact } => dev.settle(compact, args.keep).await,
             Mode::Inspect => dev.inspect(&args.name),
+            Mode::Rederive => {
+                // The path a schema change takes: marked stale, the derived
+                // tables are dropped and replayed from the base and the log.
+                let vault_id = dev.silo.id;
+                dev.conn(|_, conn| {
+                    conn.execute(
+                        "UPDATE vault_meta SET value = '0' WHERE key = 'schema_version'",
+                        [],
+                    )
+                    .unwrap();
+                    silentsilo_vfs::init_schema(conn, vault_id).unwrap();
+                });
+                std::fs::write(
+                    dev.dir.join("rederived.json"),
+                    serde_json::to_vec(&dev.picture()).unwrap(),
+                )
+                .unwrap();
+            }
         }
     });
 }
@@ -661,7 +999,7 @@ impl Dev {
     async fn act(&self, rng: &mut Rng) {
         const NAMES: &[&str] = &["a.txt", "A.txt", "report.pdf", "notă.md", "big.bin"];
         const FOLDERS: &[&str] = &["Docs", "docs", "Photos", "Școală"];
-        match rng.below(20) {
+        match rng.below(22) {
             0..=7 => {
                 let Some(folder) = rng.pick(&self.folders()) else {
                     return;
@@ -775,6 +1113,56 @@ impl Dev {
                     self.ledger(&Ledger::MayRemove { hashes: gone });
                 }
             }
+            20 => {
+                // An earlier version made current again: the restored bytes
+                // have to survive like any add.
+                let Some((id, _)) = rng.pick(&self.files(false)) else {
+                    return;
+                };
+                let Ok(list) = silentsilo_app::versions::list_versions(&self.state, &self.silo, id)
+                else {
+                    return;
+                };
+                let earlier: Vec<Uuid> = list
+                    .iter()
+                    .filter(|v| !v.current)
+                    .map(|v| v.blob_id)
+                    .collect();
+                let Some(blob) = rng.pick(&earlier) else {
+                    return;
+                };
+                // A restore replaces the current content, as an add over a
+                // name does: it becomes an earlier version.
+                let current: Vec<String> = list
+                    .iter()
+                    .filter(|v| v.current)
+                    .map(|v| v.content_hash.clone())
+                    .collect();
+                self.ledger(&Ledger::MayRemove { hashes: current });
+                if let Ok(file) = silentsilo_app::versions::restore_version(
+                    &self.state,
+                    &self.host,
+                    &self.silo,
+                    id,
+                    blob,
+                )
+                .await
+                    && let Some(hash) = file.content_hash
+                {
+                    self.ledger(&Ledger::Added { hash });
+                }
+            }
+            21 => {
+                // Now and then the silo keeps a different number of versions.
+                if rng.below(10) == 0 {
+                    let n = rng
+                        .pick(&silentsilo_vfs::versions::VERSIONS_KEPT_CHOICES)
+                        .unwrap();
+                    // Noted first: a kill after the change must not hide it.
+                    self.ledger(&Ledger::Keep { n });
+                    let _ = silentsilo_app::versions::set_policy_keep(&self.state, &self.silo, n);
+                }
+            }
             _ => {
                 let id = Uuid::from_u128(1 + rng.below(6) as u128);
                 if rng.below(4) == 0 {
@@ -793,7 +1181,7 @@ impl Dev {
 
     /// Syncs until a pass moves nothing, compacts first when asked, then
     /// writes what this device shows and opens every file it holds.
-    async fn settle(&self, compact: bool) {
+    async fn settle(&self, compact: bool, keep: usize) {
         // Every backoff over, as it would be by the time anyone looked.
         self.conn(|_, conn| {
             for target in &self.host.targets {
@@ -823,12 +1211,89 @@ impl Dev {
             }
             let _ = std::fs::remove_file(&dest);
         }
+        self.versions(keep, &scratch, &mut picture).await;
         std::fs::write(
             self.dir.join("picture.json"),
             serde_json::to_vec(&picture).unwrap(),
         )
         .unwrap();
         self.state.close_session(&self.host, self.silo.id).unwrap();
+    }
+
+    /// Each live file's newest `keep` earlier versions: where they are,
+    /// and whether the newest of them opens.
+    async fn versions(&self, keep: usize, scratch: &Path, picture: &mut Picture) {
+        picture.me = Some(self.conn(|_, conn| silentsilo_vfs::device_id(conn).unwrap()));
+        picture.referenced = self.conn(|vfs, _| {
+            vfs.referenced_blobs_with_attachments()
+                .unwrap()
+                .into_iter()
+                .collect()
+        });
+        for (id, _) in self.files(false) {
+            let Ok(list) = silentsilo_app::versions::list_versions(&self.state, &self.silo, id)
+            else {
+                continue;
+            };
+            // Newest first: each one was replaced by the one before it.
+            for (i, (newer, version)) in list.iter().zip(list.iter().skip(1)).take(keep).enumerate()
+            {
+                if version.current {
+                    continue;
+                }
+                let on_every_copy = self.on_every_copy(version.blob_id).await;
+                if i == 0 {
+                    let dest = scratch.join(format!("v-{}", version.blob_id));
+                    if let Err(e) = silentsilo_app::versions::save_version_to(
+                        &self.state,
+                        &self.host,
+                        &self.silo,
+                        id,
+                        version.blob_id,
+                        &dest,
+                    )
+                    .await
+                    {
+                        picture
+                            .unopened_versions
+                            .push(format!("{id} {}: {e}", version.blob_id));
+                    }
+                    let _ = std::fs::remove_file(&dest);
+                }
+                picture.versions.push(VersionSeen {
+                    file: id,
+                    blob: version.blob_id,
+                    hash: version.content_hash.clone(),
+                    replaced_at: newer.at,
+                    replaced_by: newer.device_id,
+                    on_every_copy,
+                });
+            }
+        }
+    }
+
+    /// Whether every copy holds this content, as a kept version or still as
+    /// content.
+    async fn on_every_copy(&self, blob_id: Uuid) -> bool {
+        for target in &self.host.targets {
+            let Ok(store) = target.open() else {
+                return false;
+            };
+            let mut found = false;
+            for key in [
+                silentsilo_sync::versions::version_key(blob_id),
+                format!("blobs/{blob_id}.sslo"),
+            ] {
+                if matches!(store.head(&key).await, Ok(Some(_))) {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+        true
     }
 
     /// What the pass would do after a month, now.
@@ -843,10 +1308,7 @@ impl Dev {
             let s = &sessions[&self.silo.id];
             (s.vault_id, s.dek.clone())
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let now = silentsilo_core::clock::unix_secs();
         let snapshot = {
             let sessions = self.state.sessions.lock().unwrap();
             silentsilo_sync::plan_compaction(&sessions[&self.silo.id].conn, vault_id, &policy, now)
@@ -880,6 +1342,15 @@ impl Dev {
                 .filter_map(Result::ok)
                 .collect();
             println!("rows: {ids:#?}");
+            let folders: Vec<String> = conn
+                .prepare("SELECT id || ' ' || path || ' ' || IFNULL(deleted_at, '-') FROM folders")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|l: &String| l.contains(name))
+                .collect();
+            println!("folders: {folders:#?}");
             let all: Vec<String> = conn
                 .prepare("SELECT id || ' ' || name || ' ' || blob_id || ' ' || IFNULL(deleted_at, '-') FROM files")
                 .unwrap()

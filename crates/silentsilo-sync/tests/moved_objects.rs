@@ -67,6 +67,7 @@ fn snapshot_at(horizon: u64) -> Snapshot {
         name_claims: Vec::new(),
         device_labels: Vec::new(),
         purged: Default::default(),
+        own_trash: None,
     }
 }
 

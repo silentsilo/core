@@ -9,6 +9,35 @@ This repository has its own version line, separate from the desktop
 application's. A client pins a tag from here; the tag it pins is what its
 release notes should say.
 
+## [Unreleased]
+
+A snapshot gains an optional field, `own_trash`, left out when nothing is
+in the trash. `SNAPSHOT_VERSION` stays 1; earlier releases ignore the field
+(`silentsilo-fixture/tests/snapshot_own_trash.rs`).
+
+### Fixed
+
+- A folder or file made offline inside a folder someone else trashed, then
+  rescued by that person's purge, stayed in the trash on a device rebuilt
+  from a snapshot and came out of it everywhere else; emptying the trash on
+  the first then took it from all of them. A snapshot now says which rows
+  are in the trash on their own (`own_trash`), and what a rescue takes from
+  under a purged folder leaves the trash in every order.
+- A device whose own records were all pruned by a compaction started its
+  chain again at 0 under the same id, and every device still holding the
+  old records reported missing records on each pass. A compaction now
+  notes the tip first, and the chain goes on from it.
+
+### Added
+
+- `silentsilo_core::clock`, read by every dated decision instead of the
+  system clock, and a `sim-clock` feature that runs it ahead by an offset.
+  Only `silentsilo-soak` turns it on.
+- `silentsilo-soak`: a simulated clock (`--sim-days`, `--day-every`), runs
+  resumable across segments (`progress.json`), checks that each file's
+  newest earlier versions are on every copy and open, and that no
+  unreferenced blob outlives the sweep's grace.
+
 ## [1.14.1] - p521 advisory
 
 No format changed.

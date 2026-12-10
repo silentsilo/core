@@ -199,7 +199,7 @@ pub(crate) fn init_derived(conn: &Connection, vault_id: Uuid) -> rusqlite::Resul
 
     crate::oplog::init_oplog_derived(conn)?;
 
-    let now = chrono::Utc::now().timestamp();
+    let now = silentsilo_core::clock::unix_secs();
     conn.execute(
         "INSERT OR IGNORE INTO vault_meta(key, value) VALUES ('vault_id', ?1)",
         [vault_id.to_string()],

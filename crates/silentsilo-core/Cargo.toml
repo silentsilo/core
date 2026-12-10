@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# A clock that runs ahead by an offset read from a file, for silentsilo-soak.
+# Never on in a shipped build.
+sim-clock = []
+
 [dependencies]
 serde = { workspace = true }
 thiserror = { workspace = true }

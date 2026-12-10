@@ -1850,7 +1850,7 @@ impl<'a> Vfs<'a> {
     /// ordinary save, which every earlier release already applies. A delete
     /// older than the last compaction has no records left and is gone.
     pub fn list_password_trash(&self) -> CoreResult<Vec<TrashedPassword>> {
-        self.password_trash_at(chrono::Utc::now().timestamp())
+        self.password_trash_at(silentsilo_core::clock::unix_secs())
     }
 
     fn password_trash_at(&self, now: i64) -> CoreResult<Vec<TrashedPassword>> {
@@ -2956,7 +2956,7 @@ mod tests {
         let id = Uuid::new_v4();
         vfs.upsert_password(id, r#"{"id":"a"}"#).unwrap();
         vfs.delete_password(id).unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = silentsilo_core::clock::unix_secs();
         assert_eq!(
             vfs.password_trash_at(now + PASSWORD_TRASH_SECS - 60)
                 .unwrap()

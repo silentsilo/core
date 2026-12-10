@@ -37,7 +37,7 @@ pub const RECOVERY_ENVELOPE_VERSION: u32 = 1;
 pub const RECOVERY_AHEAD_SECS: i64 = 30 * 86_400;
 
 fn unix_now() -> i64 {
-    std::time::SystemTime::now()
+    silentsilo_core::clock::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
@@ -294,7 +294,7 @@ fn seal_under_code(
         kdf,
         salt: hex::encode(salt),
         wrapped_dek: hex::encode(wrapped),
-        created_at: std::time::SystemTime::now()
+        created_at: silentsilo_core::clock::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),

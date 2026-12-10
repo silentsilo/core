@@ -28,7 +28,7 @@ pub use oplog::{
 pub use ops::{AttachmentBlob, MAX_ENTRY_BYTES, Vfs, guess_mime};
 pub use schema::{SCHEMA_VERSION, init_schema, root_folder_id_for};
 pub use snapshot::{
-    CompactionPolicy, PruneReport, SNAPSHOT_VERSION, Snapshot, base_horizon, capture_at,
-    choose_horizon, compact_local, holds_more, read_base, referenced_blobs,
+    CompactionPolicy, OwnTrashRow, PruneReport, SNAPSHOT_VERSION, Snapshot, base_horizon,
+    capture_at, choose_horizon, compact_local, holds_more, read_base, referenced_blobs,
     restore as restore_snapshot, state_at,
 };

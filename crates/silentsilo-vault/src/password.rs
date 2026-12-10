@@ -357,7 +357,7 @@ fn seal_with(
         kdf,
         salt: hex::encode(salt),
         wrapped_dek: hex::encode(wrapped),
-        created_at: std::time::SystemTime::now()
+        created_at: silentsilo_core::clock::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),

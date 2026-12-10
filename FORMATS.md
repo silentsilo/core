@@ -1074,6 +1074,20 @@ and 1.6.1 read the snapshot and ignore the field, which
 `silentsilo-fixture/tests/snapshot_purge_memory.rs` checks with their own
 code. What they lose by ignoring it is what they already lacked.
 
+Since core 1.15.0 a snapshot also carries `own_trash`: the trashed rows that
+are in the trash by a record of their own (`id`, `is_folder`, `at`), as
+against those trashed only because a folder above them is. Restoring a
+snapshot without it seeded a trash record for every trashed row, so a folder
+made offline inside a trashed folder and rescued by a later purge stayed in
+the trash on a device that rebuilt from a snapshot, and came out of it on
+every device that kept the log. It is written whenever a row is in the
+trash and left out otherwise, so a snapshot with nothing in the trash is
+byte for byte what 1.14.1 wrote; `SNAPSHOT_VERSION` stays 1. A snapshot
+without it restores as before. 1.0.0, 1.6.1, 1.10.0 and 1.13.0 read the
+snapshot and ignore the field, which
+`silentsilo-fixture/tests/snapshot_own_trash.rs` checks with their own code;
+they restore what they restored before.
+
 Two consequences worth stating:
 
 - Adding a `VaultOp` variant must bump `SCHEMA_VERSION`. The rebuild is what

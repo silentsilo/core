@@ -168,7 +168,7 @@ pub const HOLD_AHEAD_SECS: i64 = 30 * 86_400;
 pub const MARKER_AHEAD_SECS: i64 = 12 * 3600;
 
 fn now() -> i64 {
-    std::time::SystemTime::now()
+    silentsilo_core::clock::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)

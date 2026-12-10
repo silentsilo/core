@@ -1142,7 +1142,12 @@ Read this before "fixing" any of it.
   What runs instead is `chain_holes`, after each pass, over the chains that
   pass added to: it lets a chain start anywhere and reports only holes in
   the middle, which compaction (it removes a prefix, since a device's
-  Lamport values only grow) and rebuilds never make. They go to the report
+  Lamport values only grow) and rebuilds never make. A compaction that
+  prunes a device's whole chain notes its tip first
+  (`keep_own_chain_tip`, in `vault_meta`), and the next record continues
+  from it: before core 1.15.0 that device started again at 0 under the same id,
+  and every device still holding its old records reported holes on each
+  pass. They go to the report
   as `chain_holes` and to the warnings. A tail cut off, or the newest
   snapshot deleted before a join, still needs the checkpoint.
 - **`derivation` on key envelopes decides more than it looks.** It shipped
@@ -1203,7 +1208,13 @@ Read this before "fixing" any of it.
   empty silo lost its root and every lookup of the top of the silo failed).
 - **A purge never deletes what its author did not name.** Entries another
   device put in a purged folder meanwhile move to the top of the silo, as do
-  entries a later record creates there (`purged_ids`). A rebuild writes
+  entries a later record creates there (`purged_ids`). They come out of the
+  trash the purged folder put them in, in every order; what was trashed by
+  a record of its own stays there. A snapshot says which trashed rows are
+  trashed on their own (`own_trash`, FORMATS.md): before core 1.15.0 a
+  device rebuilt from one counted every trashed row as its own, kept a
+  rescued folder in the trash that every other device showed, and emptying
+  its trash then took the folder from all of them. A rebuild writes
   again, on top, only what this device wrote and no copy took
   (`vfs::undelivered_own_ops`, `sync::apply_rebuild`). Not `pushed = 0`: that
   flag waits for every copy still taking records, so beside an unplugged
@@ -1622,5 +1633,14 @@ The checklist, in order:
    then loses no translation. A test that compares the message compares
    `coded::english(&err)`. These are messages, never stored, so no format
    moves.
-9. **Update this page and FORMATS.md in the same commit** when behavior they
+9. **Does it date something?** A grace, a sweep, a record's time, a
+   policy's date: read `silentsilo_core::clock::now()` (or `unix_secs`,
+   `unix_millis`), never `SystemTime::now()`. With the `sim-clock` feature,
+   which only `silentsilo-soak` turns on, that clock runs ahead by an
+   offset, so the soak covers months of graces in hours; a call that
+   bypasses it is a decision the soak never ages. Transport keeps the real
+   clock (an S3 signature, a multipart cutoff the server dates, a token's
+   expiry). No shipped build has the feature: the extractor is built with
+   `-p silentsilo-extract`, which leaves it off.
+10. **Update this page and FORMATS.md in the same commit** when behavior they
    describe moves.

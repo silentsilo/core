@@ -258,7 +258,7 @@ pub fn release_purged_blobs(
     root: &std::path::Path,
     blob_ids: &[Uuid],
 ) {
-    let now = std::time::SystemTime::now()
+    let now = silentsilo_core::clock::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
     let has_storage = silentsilo_vault::has_storage(root, !host.targets(silo_id).is_empty(), now);

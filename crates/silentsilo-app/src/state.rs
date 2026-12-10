@@ -459,7 +459,7 @@ impl AppState {
             )
             .into());
         }
-        let now_ms = std::time::SystemTime::now()
+        let now_ms = silentsilo_core::clock::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
@@ -529,7 +529,7 @@ impl AppState {
                 .clone()
         };
         let mut spool = self.audit_spool(id)?;
-        let now = std::time::SystemTime::now()
+        let now = silentsilo_core::clock::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
@@ -756,7 +756,7 @@ fn log_lock(host: &dyn Host, session: &VaultSession) {
 /// closes its sessions itself. Call it before the session is dropped.
 pub fn record_lock(session: &VaultSession) -> Result<(), String> {
     let device = silentsilo_vfs::device_id(&session.conn).map_err(|e| e.to_string())?;
-    let now_ms = std::time::SystemTime::now()
+    let now_ms = silentsilo_core::clock::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);

@@ -37,7 +37,7 @@ fn blobs_dir(vault_root: &Path) -> PathBuf {
 }
 
 fn now() -> i64 {
-    std::time::SystemTime::now()
+    silentsilo_core::clock::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)

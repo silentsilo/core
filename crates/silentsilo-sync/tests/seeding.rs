@@ -342,6 +342,7 @@ async fn rotated_pair() -> (
         name_claims: Vec::new(),
         device_labels: Vec::new(),
         purged: Default::default(),
+        own_trash: None,
     };
     silentsilo_sync::put_snapshot(&stale, &old, &snapshot)
         .await

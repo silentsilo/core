@@ -2623,7 +2623,7 @@ pub async fn write_rotation_proof(
 ) -> Result<(), SyncError> {
     let proof = RotationProof {
         version: ROTATION_PROOF_VERSION,
-        rotated_at: std::time::SystemTime::now()
+        rotated_at: silentsilo_core::clock::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),
@@ -3052,7 +3052,7 @@ pub async fn settle_recovery_envelope(
     let mut settlement = RecoverySettlement::default();
     let mut recovery = silentsilo_vault::load_recovery_envelope(vault_root).ok();
     // No envelope dated further ahead than this is adopted, tagged or not.
-    let date_limit = std::time::SystemTime::now()
+    let date_limit = silentsilo_core::clock::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)

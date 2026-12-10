@@ -119,7 +119,7 @@ pub async fn marker_bytes(
 /// The date in a marker fetched earlier, if it opens with `kek`, names
 /// `credential_id` and is not dated past [`MARKER_CLOCK_SLACK_SECS`].
 pub fn marker_date(bytes: &[u8], kek: &ContentKek, credential_id: &str) -> Option<i64> {
-    let now = std::time::SystemTime::now()
+    let now = silentsilo_core::clock::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
@@ -202,7 +202,7 @@ pub const RECOVERY_MARKER_ID: &str = "recovery";
 /// more than [`MARKER_CLOCK_SLACK_SECS`] past their clocks, and a local date
 /// far ahead can only be one storage made up.
 pub fn recovery_off_date(local: Option<i64>) -> i64 {
-    let now = std::time::SystemTime::now()
+    let now = silentsilo_core::clock::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);

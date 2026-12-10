@@ -363,7 +363,7 @@ pub async fn recovery_join_provision(
     // silo's current key, whatever opened it. One with none is what releases
     // before 1.6.0 wrote, which the passes after this one settle. None dated
     // past the limit: the next code made here would be dated after it.
-    let date_limit = std::time::SystemTime::now()
+    let date_limit = silentsilo_core::clock::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)

@@ -361,7 +361,7 @@ pub fn owed_now(state: &AppState, host: &dyn Host, silo_id: Uuid) -> usize {
 }
 
 fn unix_now() -> i64 {
-    std::time::SystemTime::now()
+    silentsilo_core::clock::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
@@ -2668,7 +2668,7 @@ async fn run_compaction(
     vault_id: uuid::Uuid,
     listing: &PassListing<'_>,
 ) -> Result<usize, String> {
-    let now = std::time::SystemTime::now()
+    let now = silentsilo_core::clock::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
@@ -2849,7 +2849,7 @@ async fn run_blob_sweep(
     scope: SweepScope,
 ) -> Result<usize, String> {
     let (target, store) = target;
-    let now = std::time::SystemTime::now()
+    let now = silentsilo_core::clock::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
