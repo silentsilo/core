@@ -9,6 +9,16 @@ This repository has its own version line, separate from the desktop
 application's. A client pins a tag from here; the tag it pins is what its
 release notes should say.
 
+## [1.14.1] - p521 advisory
+
+No format changed.
+
+### Security
+
+- `p521` 0.14.1, through `russh` (RUSTSEC-2026-0662: private keys could
+  leak through the digest signing API, which signs with a P-521 SSH key).
+  The extraction tool built from this tag carries the fixed crate.
+
 ## [1.14.0] - earlier versions and backup destinations
 
 New objects at the root of a copy, under `versions/` and `destination/`,

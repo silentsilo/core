@@ -1318,9 +1318,9 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -1365,9 +1365,9 @@ checksum = "9e5e8f6c15a24b9a3ee5efec809ccd006d3b30e8b3bb63c39af737c7f87daa1d"
 
 [[package]]
 name = "elliptic-curve"
-version = "0.14.1"
+version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d65aa39b3a5c1c9c1b745c9a019234bb7a21b77abcb4f4d266d706e2d577d65"
+checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
 dependencies = [
  "base16ct",
  "crypto-bigint",
@@ -2778,9 +2778,9 @@ dependencies = [
 
 [[package]]
 name = "p521"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
+checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
 dependencies = [
  "base16ct",
  "ecdsa",
@@ -4068,21 +4068,21 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-app"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "async-trait",
  "hex",
  "rusqlite 0.43.0",
  "serde",
  "serde_json",
- "silentsilo-audit 1.14.0",
- "silentsilo-core 1.14.0",
- "silentsilo-crypto 1.14.0",
- "silentsilo-store 1.14.0",
- "silentsilo-sync 1.14.0",
+ "silentsilo-audit 1.14.1",
+ "silentsilo-core 1.14.1",
+ "silentsilo-crypto 1.14.1",
+ "silentsilo-store 1.14.1",
+ "silentsilo-sync 1.14.1",
  "silentsilo-testkit",
- "silentsilo-vault 1.14.0",
- "silentsilo-vfs 1.14.0",
+ "silentsilo-vault 1.14.1",
+ "silentsilo-vfs 1.14.1",
  "tempfile",
  "tokio",
  "uuid",
@@ -4192,7 +4192,7 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-audit"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "blake3",
  "hex",
@@ -4200,7 +4200,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "silentsilo-crypto 1.14.0",
+ "silentsilo-crypto 1.14.1",
  "tempfile",
  "thiserror",
  "uuid",
@@ -4314,7 +4314,7 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-cloud"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "async-trait",
  "base64",
@@ -4324,8 +4324,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "silentsilo-s3 1.14.0",
- "silentsilo-store 1.14.0",
+ "silentsilo-s3 1.14.1",
+ "silentsilo-store 1.14.1",
  "tempfile",
  "thiserror",
  "tokio",
@@ -4415,7 +4415,7 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-core"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "serde",
  "tempfile",
@@ -4568,7 +4568,7 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-crypto"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -4578,7 +4578,7 @@ dependencies = [
  "p256",
  "rand 0.9.5",
  "sha2 0.10.9",
- "silentsilo-core 1.14.0",
+ "silentsilo-core 1.14.1",
  "tempfile",
  "thiserror",
  "uuid",
@@ -4587,7 +4587,7 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-extract"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "base64",
  "blake3",
@@ -4595,14 +4595,14 @@ dependencies = [
  "libc",
  "rusqlite 0.43.0",
  "serde_json",
- "silentsilo-audit 1.14.0",
- "silentsilo-core 1.14.0",
- "silentsilo-crypto 1.14.0",
+ "silentsilo-audit 1.14.1",
+ "silentsilo-core 1.14.1",
+ "silentsilo-crypto 1.14.1",
  "silentsilo-fixture",
- "silentsilo-store 1.14.0",
- "silentsilo-sync 1.14.0",
- "silentsilo-vault 1.14.0",
- "silentsilo-vfs 1.14.0",
+ "silentsilo-store 1.14.1",
+ "silentsilo-sync 1.14.1",
+ "silentsilo-vault 1.14.1",
+ "silentsilo-vfs 1.14.1",
  "tempfile",
  "tokio",
  "uuid",
@@ -4612,7 +4612,7 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-fido"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "aes 0.8.4",
  "base64",
@@ -4640,7 +4640,7 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-fixture"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "blake3",
  "hex",
@@ -4649,14 +4649,14 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "silentsilo-app 1.13.0",
- "silentsilo-app 1.14.0",
+ "silentsilo-app 1.14.1",
  "silentsilo-app 1.6.1",
- "silentsilo-audit 1.14.0",
+ "silentsilo-audit 1.14.1",
  "silentsilo-audit 1.9.0",
- "silentsilo-core 1.14.0",
+ "silentsilo-core 1.14.1",
  "silentsilo-crypto 1.0.0",
  "silentsilo-crypto 1.10.0",
- "silentsilo-crypto 1.14.0",
+ "silentsilo-crypto 1.14.1",
  "silentsilo-crypto 1.6.1",
  "silentsilo-fido",
  "silentsilo-store 1.0.0",
@@ -4665,7 +4665,7 @@ dependencies = [
  "silentsilo-store 1.11.8",
  "silentsilo-store 1.12.0",
  "silentsilo-store 1.13.0",
- "silentsilo-store 1.14.0",
+ "silentsilo-store 1.14.1",
  "silentsilo-store 1.6.1",
  "silentsilo-sync 1.0.0",
  "silentsilo-sync 1.10.0",
@@ -4673,7 +4673,7 @@ dependencies = [
  "silentsilo-sync 1.11.8",
  "silentsilo-sync 1.12.0",
  "silentsilo-sync 1.13.0",
- "silentsilo-sync 1.14.0",
+ "silentsilo-sync 1.14.1",
  "silentsilo-sync 1.6.1",
  "silentsilo-vault 1.0.0",
  "silentsilo-vault 1.10.0",
@@ -4681,12 +4681,12 @@ dependencies = [
  "silentsilo-vault 1.11.8",
  "silentsilo-vault 1.12.0",
  "silentsilo-vault 1.13.0",
- "silentsilo-vault 1.14.0",
+ "silentsilo-vault 1.14.1",
  "silentsilo-vault 1.6.1",
  "silentsilo-vfs 1.0.0",
  "silentsilo-vfs 1.10.0",
  "silentsilo-vfs 1.13.0",
- "silentsilo-vfs 1.14.0",
+ "silentsilo-vfs 1.14.1",
  "silentsilo-vfs 1.6.1",
  "tempfile",
  "tokio",
@@ -4822,7 +4822,7 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-s3"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "aws-credential-types",
  "aws-sdk-s3",
@@ -4833,7 +4833,7 @@ dependencies = [
  "jni",
  "rustls",
  "rustls-platform-verifier",
- "silentsilo-core 1.14.0",
+ "silentsilo-core 1.14.1",
  "silentsilo-testkit",
  "tempfile",
  "thiserror",
@@ -4843,17 +4843,17 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-soak"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "libc",
  "rusqlite 0.43.0",
  "serde",
  "serde_json",
- "silentsilo-app 1.14.0",
- "silentsilo-store 1.14.0",
- "silentsilo-sync 1.14.0",
- "silentsilo-vault 1.14.0",
- "silentsilo-vfs 1.14.0",
+ "silentsilo-app 1.14.1",
+ "silentsilo-store 1.14.1",
+ "silentsilo-sync 1.14.1",
+ "silentsilo-vault 1.14.1",
+ "silentsilo-vfs 1.14.1",
  "tokio",
  "uuid",
  "windows-sys 0.61.2",
@@ -5019,7 +5019,7 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-store"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "async-trait",
  "objc2-foundation",
@@ -5030,8 +5030,8 @@ dependencies = [
  "russh-sftp",
  "serde",
  "serde_json",
- "silentsilo-core 1.14.0",
- "silentsilo-s3 1.14.0",
+ "silentsilo-core 1.14.1",
+ "silentsilo-s3 1.14.1",
  "silentsilo-testkit",
  "tempfile",
  "thiserror",
@@ -5191,7 +5191,7 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-sync"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -5199,14 +5199,14 @@ dependencies = [
  "rusqlite 0.43.0",
  "serde",
  "serde_json",
- "silentsilo-audit 1.14.0",
- "silentsilo-core 1.14.0",
- "silentsilo-crypto 1.14.0",
- "silentsilo-s3 1.14.0",
- "silentsilo-store 1.14.0",
+ "silentsilo-audit 1.14.1",
+ "silentsilo-core 1.14.1",
+ "silentsilo-crypto 1.14.1",
+ "silentsilo-s3 1.14.1",
+ "silentsilo-store 1.14.1",
  "silentsilo-testkit",
- "silentsilo-vault 1.14.0",
- "silentsilo-vfs 1.14.0",
+ "silentsilo-vault 1.14.1",
+ "silentsilo-vfs 1.14.1",
  "tempfile",
  "thiserror",
  "tokio",
@@ -5216,7 +5216,7 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-testkit"
-version = "1.14.0"
+version = "1.14.1"
 
 [[package]]
 name = "silentsilo-vault"
@@ -5415,7 +5415,7 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-vault"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2 0.5.3",
@@ -5431,10 +5431,10 @@ dependencies = [
  "security-framework-sys",
  "serde",
  "serde_json",
- "silentsilo-cloud 1.14.0",
- "silentsilo-core 1.14.0",
- "silentsilo-crypto 1.14.0",
- "silentsilo-store 1.14.0",
+ "silentsilo-cloud 1.14.1",
+ "silentsilo-core 1.14.1",
+ "silentsilo-crypto 1.14.1",
+ "silentsilo-store 1.14.1",
  "silentsilo-testkit",
  "tempfile",
  "thiserror",
@@ -5581,7 +5581,7 @@ dependencies = [
 
 [[package]]
 name = "silentsilo-vfs"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "base64",
  "blake3",
@@ -5590,9 +5590,9 @@ dependencies = [
  "rusqlite 0.43.0",
  "serde",
  "serde_json",
- "silentsilo-core 1.14.0",
- "silentsilo-crypto 1.14.0",
- "silentsilo-vault 1.14.0",
+ "silentsilo-core 1.14.1",
+ "silentsilo-crypto 1.14.1",
+ "silentsilo-vault 1.14.1",
  "tempfile",
  "unicode-normalization",
  "uuid",
