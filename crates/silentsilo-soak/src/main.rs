@@ -18,6 +18,12 @@
 //! full check of what the stop left. It ends once the clock reaches
 //! `--sim-days` and the final check passes, with `COMPLETE` in `report.log`.
 //!
+//! With `--copies N` the silo has N folder copies. Copy 0 is on every
+//! device's list for good; each device adds and removes the others on its
+//! own and marks them never-delete or ordinary for every device. Checks add:
+//! no islands while copy 0 is common, nothing deleted from a copy that
+//! stayed never-delete, and the sweep's grace per ordinary copy.
+//!
 //! Besides what survives, every check asks each file's newest earlier
 //! versions, as many as the smallest count the silo was ever set to keep, to
 //! open: an earlier version the sweep let go before its time is a failure.
@@ -65,6 +71,8 @@ const UNREFERENCED_FILE: &str = "unreferenced.json";
 /// The sweep's grace, and the slack given past it: a day until a device's
 /// sweep first sees the blob, two for the sweep clock's own limit.
 const GRACE_DAYS: i64 = 30;
+/// What each never-delete copy held at the last check.
+const NEVER_DELETE_FILE: &str = "never-delete.json";
 const SLACK_DAYS: i64 = 3;
 const WRAP: [u8; 32] = [0x5a; 32];
 
@@ -85,6 +93,7 @@ struct Args {
     sim_days: u64,
     day_every: u64,
     keep: usize,
+    copies: usize,
 }
 
 fn args() -> Args {
@@ -104,6 +113,7 @@ fn args() -> Args {
         sim_days: 0,
         day_every: 600,
         keep: silentsilo_vfs::versions::VERSIONS_KEPT,
+        copies: 1,
     };
     while let Some(flag) = raw.next() {
         let mut value = || raw.next().unwrap_or_else(|| panic!("{flag} needs a value"));
@@ -121,6 +131,7 @@ fn args() -> Args {
             "--sim-days" => args.sim_days = value().parse().expect("a number of days"),
             "--day-every" => args.day_every = value().parse().expect("seconds"),
             "--keep" => args.keep = value().parse().expect("a number"),
+            "--copies" => args.copies = value().parse().expect("a number of copies"),
             other => panic!("unknown argument {other}"),
         }
     }
@@ -159,8 +170,49 @@ fn load_silo(work: &Path) -> Silo {
     serde_json::from_slice(&std::fs::read(silo_file(work)).expect("silo.json")).expect("silo.json")
 }
 
+/// One copy on a device's own list, as `targets.json` in its folder keeps
+/// it: devices with different lists are what destinations are about.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Chosen {
+    /// Which of the silo's copies (`silo.json`).
+    index: usize,
+    /// When this device took it on, by the simulated clock.
+    added_at: i64,
+}
+
 struct SoakHost {
-    targets: Vec<StoreConfig>,
+    /// Every copy the silo has; copy 0 is on every device's list for good.
+    all: Vec<StoreConfig>,
+    dir: PathBuf,
+}
+
+impl SoakHost {
+    fn chosen(&self) -> Vec<Chosen> {
+        std::fs::read(self.dir.join("targets.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_else(|| {
+                vec![Chosen {
+                    index: 0,
+                    added_at: 0,
+                }]
+            })
+    }
+
+    fn choose(&self, chosen: &[Chosen]) {
+        save_atomically(
+            &self.dir.join("targets.json"),
+            &serde_json::to_vec(chosen).unwrap(),
+        );
+    }
+
+    /// The copies this device writes to now.
+    fn configs(&self) -> Vec<StoreConfig> {
+        self.chosen()
+            .iter()
+            .map(|c| self.all[c.index].clone())
+            .collect()
+    }
 }
 
 impl Host for SoakHost {
@@ -169,12 +221,11 @@ impl Host for SoakHost {
         eprintln!("warning [{area}] {detail}");
     }
     fn targets(&self, _silo_id: Uuid) -> Vec<BackupTarget> {
-        self.targets
+        self.chosen()
             .iter()
-            .enumerate()
-            .map(|(i, config)| BackupTarget {
-                config: config.clone(),
-                label: format!("copy {i}"),
+            .map(|c| BackupTarget {
+                config: self.all[c.index].clone(),
+                label: format!("copy {}", c.index),
                 role: TargetRole::Working,
             })
             .collect()
@@ -292,11 +343,16 @@ fn supervise(args: &Args) {
         let targets = match &args.storage {
             Some(path) => serde_json::from_slice(&std::fs::read(path).unwrap())
                 .expect("a JSON list of storage settings"),
-            None => {
-                let folder = work.join("storage");
-                std::fs::create_dir_all(&folder).unwrap();
-                vec![StoreConfig::Folder { path: folder }]
-            }
+            None => (0..args.copies.max(1))
+                .map(|i| {
+                    let folder = match i {
+                        0 => work.join("storage"),
+                        i => work.join(format!("storage-{i}")),
+                    };
+                    std::fs::create_dir_all(&folder).unwrap();
+                    StoreConfig::Folder { path: folder }
+                })
+                .collect(),
         };
         let silo = Silo {
             vault_id: Uuid::new_v4(),
@@ -661,54 +717,130 @@ fn check(work: &Path, devices: usize, left_out: Option<usize>) -> Result<String,
     ))
 }
 
-/// Blobs in storage that no settled device references must be gone once
-/// the grace is over: a sweep that never deletes fills the copy for good.
-/// Reads folder copies only, the one kind the supervisor can list itself.
-/// Answers how many unreferenced blobs are still within their grace.
+/// Objects under `prefix` in a folder copy, by name.
+fn folder_objects(path: &Path, prefix: &str) -> BTreeSet<String> {
+    std::fs::read_dir(path.join(prefix))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|name| name.ends_with(".sslo"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The copies, one by one, as the settled devices see them. A copy that
+/// stayed never-delete since the last check lost nothing in between; on an
+/// ordinary copy someone uses, a blob no settled device references is gone
+/// once the grace is over, counted from when it was first seen unreferenced
+/// there while the copy was ordinary. Folder copies only, the kind the
+/// supervisor can list itself. Answers how many unreferenced blobs are
+/// still within their grace.
 fn sweep_check(work: &Path, pictures: &[Picture], now: i64) -> Result<usize, String> {
+    if let Some(p) = pictures.iter().find(|p| p.islands) {
+        return Err(format!(
+            "device {:?} sees islands although copy 0 is on every list",
+            p.me
+        ));
+    }
     let referenced: HashSet<Uuid> = pictures
         .iter()
         .flat_map(|p| p.referenced.iter().copied())
         .collect();
-    let mut first_seen: std::collections::BTreeMap<Uuid, i64> =
-        std::fs::read(work.join(UNREFERENCED_FILE))
+    let read = |file: &str| -> std::collections::BTreeMap<String, serde_json::Value> {
+        std::fs::read(work.join(file))
             .ok()
             .and_then(|raw| serde_json::from_slice(&raw).ok())
-            .unwrap_or_default();
-    let mut present = HashSet::new();
-    for target in load_silo(work).targets {
-        let StoreConfig::Folder { path } = target else {
+            .unwrap_or_default()
+    };
+    // "copy/blob" -> when first seen unreferenced there.
+    let mut first_seen: std::collections::BTreeMap<String, i64> = read(UNREFERENCED_FILE)
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v.as_i64()?)))
+        .collect();
+    // copy -> what a never-delete copy held at the last check.
+    let mut kept: std::collections::BTreeMap<String, BTreeSet<String>> = read(NEVER_DELETE_FILE)
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, serde_json::from_value(v).ok()?)))
+        .collect();
+
+    let mut in_grace = 0;
+    let limit = (GRACE_DAYS + SLACK_DAYS) * DAY as i64;
+    for config in load_silo(work).targets {
+        let target = config.target_id();
+        let StoreConfig::Folder { path } = config else {
             continue;
         };
-        let Ok(entries) = std::fs::read_dir(path.join("blobs")) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if let Some(id) = name
-                .strip_suffix(".sslo")
-                .and_then(|s| Uuid::parse_str(s).ok())
+        let name = target.to_string();
+        let seen: Vec<bool> = pictures
+            .iter()
+            .filter_map(|p| {
+                p.copies
+                    .iter()
+                    .find(|(t, _)| *t == target)
+                    .map(|(_, nd)| *nd)
+            })
+            .collect();
+        let never_delete = seen.iter().any(|nd| *nd);
+        let used = !seen.is_empty();
+        let mut held = folder_objects(&path, "blobs");
+        held.extend(
+            folder_objects(&path, "versions")
+                .into_iter()
+                .map(|v| format!("versions/{v}")),
+        );
+
+        if never_delete {
+            if let Some(before) = kept.get(&name)
+                && let Some(gone) = before.iter().find(|o| !held.contains(*o))
             {
-                present.insert(id);
+                return Err(format!(
+                    "{gone} was deleted from never-delete copy {path:?}"
+                ));
             }
+            kept.insert(name.clone(), held);
+            // No grace counts on a never-delete copy: set back to ordinary,
+            // what it kept waits the whole grace from then.
+            first_seen.retain(|k, _| !k.starts_with(&format!("{name}/")));
+            continue;
         }
-    }
-    first_seen.retain(|id, _| present.contains(id) && !referenced.contains(id));
-    for id in present.iter().filter(|id| !referenced.contains(id)) {
-        first_seen.entry(*id).or_insert(now);
+        kept.remove(&name);
+        if !used {
+            first_seen.retain(|k, _| !k.starts_with(&format!("{name}/")));
+            continue;
+        }
+        let unreferenced: BTreeSet<String> = held
+            .iter()
+            .filter(|o| !o.starts_with("versions/"))
+            .filter_map(|o| Uuid::parse_str(o.strip_suffix(".sslo")?).ok())
+            .filter(|id| !referenced.contains(id))
+            .map(|id| format!("{name}/{id}"))
+            .collect();
+        first_seen.retain(|k, _| !k.starts_with(&format!("{name}/")) || unreferenced.contains(k));
+        for key in &unreferenced {
+            first_seen.entry(key.clone()).or_insert(now);
+        }
+        for key in &unreferenced {
+            let since = first_seen[key];
+            if now - since > limit {
+                return Err(format!(
+                    "blob {key} is still in copy {path:?} {} days after it was first seen unreferenced",
+                    (now - since) / DAY as i64
+                ));
+            }
+            in_grace += 1;
+        }
     }
     save_atomically(
         &work.join(UNREFERENCED_FILE),
         &serde_json::to_vec(&first_seen).unwrap(),
     );
-    let limit = (GRACE_DAYS + SLACK_DAYS) * DAY as i64;
-    if let Some((id, since)) = first_seen.iter().find(|(_, since)| now - **since > limit) {
-        return Err(format!(
-            "blob {id} is still in storage {} days after it was first seen unreferenced",
-            (now - since) / DAY as i64
-        ));
-    }
-    Ok(first_seen.len())
+    save_atomically(
+        &work.join(NEVER_DELETE_FILE),
+        &serde_json::to_vec(&kept).unwrap(),
+    );
+    Ok(in_grace)
 }
 
 // ── A device ────────────────────────────────────────────────────────
@@ -758,6 +890,13 @@ struct Picture {
     /// Every blob this device still needs: content, trash, attachments.
     #[serde(default)]
     referenced: BTreeSet<Uuid>,
+    /// The copies on this device's list, and whether it treats each as
+    /// never-delete.
+    #[serde(default)]
+    copies: Vec<(Uuid, bool)>,
+    /// Whether this device sees devices with no copy in common.
+    #[serde(default)]
+    islands: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -827,7 +966,8 @@ impl Dev {
     async fn open(n: usize, dir: PathBuf, silo: Silo) -> Self {
         let root = dir.join("silo");
         let host = SoakHost {
-            targets: silo.targets,
+            all: silo.targets,
+            dir: dir.clone(),
         };
         let session = if root.join("vault.db.enc").exists() {
             let (session, _) =
@@ -843,7 +983,7 @@ impl Dev {
             flows::enrol_device_key(&session, &key()).unwrap();
             session
         } else {
-            let store = host.targets[0].open().expect("the storage opens");
+            let store = host.all[0].open().expect("the storage opens");
             let offer = flows::key_join_begin(&*store)
                 .await
                 .expect("a silo to join");
@@ -915,7 +1055,7 @@ impl Dev {
             .dek
             .clone();
         let mut best: Option<(silentsilo_vfs::Snapshot, Vec<silentsilo_vfs::OpRecord>)> = None;
-        for target in &self.host.targets {
+        for target in &self.host.configs() {
             let store = target.open().unwrap();
             if let Ok(Some(found)) = silentsilo_sync::fetch_rebuild(&*store, &dek).await
                 && best.as_ref().is_none_or(|(b, ops)| {
@@ -999,7 +1139,7 @@ impl Dev {
     async fn act(&self, rng: &mut Rng) {
         const NAMES: &[&str] = &["a.txt", "A.txt", "report.pdf", "notă.md", "big.bin"];
         const FOLDERS: &[&str] = &["Docs", "docs", "Photos", "Școală"];
-        match rng.below(22) {
+        match rng.below(23) {
             0..=7 => {
                 let Some(folder) = rng.pick(&self.folders()) else {
                     return;
@@ -1152,6 +1292,11 @@ impl Dev {
                     self.ledger(&Ledger::Added { hash });
                 }
             }
+            22 => {
+                if self.host.all.len() > 1 && rng.below(3) == 0 {
+                    self.change_copies(rng).await;
+                }
+            }
             21 => {
                 // Now and then the silo keeps a different number of versions.
                 if rng.below(10) == 0 {
@@ -1184,7 +1329,7 @@ impl Dev {
     async fn settle(&self, compact: bool, keep: usize) {
         // Every backoff over, as it would be by the time anyone looked.
         self.conn(|_, conn| {
-            for target in &self.host.targets {
+            for target in &self.host.configs() {
                 silentsilo_vfs::reset_target_backoff(conn, target.target_id()).unwrap();
             }
         });
@@ -1224,6 +1369,14 @@ impl Dev {
     /// and whether the newest of them opens.
     async fn versions(&self, keep: usize, scratch: &Path, picture: &mut Picture) {
         picture.me = Some(self.conn(|_, conn| silentsilo_vfs::device_id(conn).unwrap()));
+        picture.copies =
+            silentsilo_app::destination::targets_with_roles(&self.state, &self.host, self.silo.id)
+                .iter()
+                .map(|t| (t.config.target_id(), !t.role.allows_delete()))
+                .collect();
+        picture.islands =
+            silentsilo_app::destination::islands(&self.state, &self.host, self.silo.id, None)
+                .is_some();
         picture.referenced = self.conn(|vfs, _| {
             vfs.referenced_blobs_with_attachments()
                 .unwrap()
@@ -1272,10 +1425,68 @@ impl Dev {
         }
     }
 
+    /// Adds a copy, removes one, or turns never-delete on or off on one, as
+    /// a person does from Settings. Copy 0 stays on every list and ordinary.
+    async fn change_copies(&self, rng: &mut Rng) {
+        let mut chosen = self.host.chosen();
+        match rng.below(3) {
+            0 => {
+                let missing: Vec<usize> = (1..self.host.all.len())
+                    .filter(|i| !chosen.iter().any(|c| c.index == *i))
+                    .collect();
+                if let Some(index) = rng.pick(&missing) {
+                    chosen.push(Chosen {
+                        index,
+                        added_at: silentsilo_core::clock::unix_secs(),
+                    });
+                    self.host.choose(&chosen);
+                    println!("added copy {index}");
+                }
+            }
+            1 => {
+                let mine: Vec<usize> = chosen.iter().map(|c| c.index).filter(|i| *i != 0).collect();
+                if let Some(index) = rng.pick(&mine) {
+                    chosen.retain(|c| c.index != index);
+                    self.host.choose(&chosen);
+                    println!("removed copy {index}");
+                }
+            }
+            _ => {
+                let mine: Vec<usize> = chosen.iter().map(|c| c.index).filter(|i| *i != 0).collect();
+                if let Some(index) = rng.pick(&mine) {
+                    let never_delete = rng.below(2) == 0;
+                    let target = self.host.all[index].target_id();
+                    match silentsilo_app::destination::set_role(
+                        &self.state,
+                        &self.host,
+                        &self.silo,
+                        target,
+                        never_delete,
+                    )
+                    .await
+                    {
+                        Ok(()) => println!("copy {index} never-delete: {never_delete}"),
+                        Err(e) => println!("copy {index} role not set: {e}"),
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether every copy holds this content, as a kept version or still as
     /// content.
     async fn on_every_copy(&self, blob_id: Uuid) -> bool {
-        for target in &self.host.targets {
+        // A copy added lately gets the earlier versions from its first
+        // sweeps; until then it is not counted.
+        let now = silentsilo_core::clock::unix_secs();
+        let settled: Vec<StoreConfig> = self
+            .host
+            .chosen()
+            .iter()
+            .filter(|c| c.index == 0 || now - c.added_at > 2 * DAY as i64)
+            .map(|c| self.host.all[c.index].clone())
+            .collect();
+        for target in &settled {
             let Ok(store) = target.open() else {
                 return false;
             };
@@ -1315,7 +1526,7 @@ impl Dev {
                 .ok()
                 .flatten()?
         };
-        for target in &self.host.targets {
+        for target in &self.host.configs() {
             let store = target.open().ok()?;
             silentsilo_sync::publish_compaction(&*store, &dek, &snapshot, true)
                 .await
