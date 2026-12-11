@@ -17,6 +17,10 @@ in the trash. `SNAPSHOT_VERSION` stays 1; earlier releases ignore the field
 
 ### Fixed
 
+- After a power cut, a blob a device had just downloaded could read as
+  zeros, and the file would not open there though every copy held it. A
+  download is now flushed to disk before it takes its name, and a cached
+  blob that will not decrypt is fetched again from a copy.
 - With devices on different copies, a change a device sent just before
   compacting the copy they share was lost for good on a device that also
   wrote to a copy with no snapshot: that copy held the lowest horizon at
@@ -35,6 +39,11 @@ in the trash. `SNAPSHOT_VERSION` stays 1; earlier releases ignore the field
 
 ### Added
 
+- `flows::unsent_before_rejoin` and `flows::rejoin_in_place`: a device
+  whose key was replaced on another device is set up again where it is,
+  with a current key or the recovery code, and keeps the changes and the
+  content it had not sent. Before, the apps said to remove the silo and set
+  it up again, which lost them.
 - `silentsilo_core::clock`, read by every dated decision instead of the
   system clock, and a `sim-clock` feature that runs it ahead by an offset.
   Only `silentsilo-soak` turns it on.

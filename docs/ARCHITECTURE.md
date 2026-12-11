@@ -303,6 +303,17 @@ KEK envelope only opens under the current DEK, and `kek_envelope_state` turns
 that into `needs_rejoin`. Without that gate, the stale device pushed records
 nobody could read and overwrote the rotated KEK envelope with its own.
 
+That device is set up again where it is (`flows::rejoin_in_place`), with a
+current key or the recovery code, and keeps what it had not sent, as a
+rebuild does: `unsent_before_rejoin` reads its unsent records and the content
+only it holds and seals its state; the new silo is made beside the old one,
+the content and the activity-log queue copied in, the records written again
+under the new identity, and only then do the folders trade places, so a stop
+before leaves the old silo whole and one after the new one. The content KEK
+does not change with a rotation, so content sealed before opens after. Before
+core 1.15.0 the apps said to remove the silo and set it up again, which lost
+every change made offline since the key was replaced.
+
 The same check answers a second question, because that envelope alone cannot
 tell a rotation from someone putting an old copy of it back. The reseal works
 through `ops/` and `snapshots/` and writes `keys/content.kek` last, so an
@@ -675,9 +686,13 @@ row written concurrently on another device may still need the bytes. All
 transfers stream through disk (`put_from_file`/`get_to_file`); nothing
 holds a whole blob in memory.
 
-A blob is written under `<id>.sslo.part` and renamed when whole, both by an
-import (`encrypt_stream`) and by a download (`fetch_blob`), so nothing reads
-a half-written file as stored content. A download, and a seed before it
+A blob is written under `<id>.sslo.part`, flushed to disk and renamed when
+whole, both by an import (`encrypt_stream`) and by a download (`fetch_blob`),
+so nothing reads a half-written file as stored content; before core 1.15.0
+a download was renamed unflushed, and a power cut left zeros under the name.
+A cached blob that will not decrypt is fetched again from a copy, which
+replaces it only once whole and checked (`files::decrypt_to_file`), so a
+cache that is the content's only home is never thrown away. A download, and a seed before it
 writes, also checks the header names that blob (`check_blob_header`): other
 bytes under its name never reach the cache, where they would be opened and
 sent to the copies that lack it, and the next copy is tried. A header of a
@@ -1082,7 +1097,7 @@ bucket):
 | Machine gone, project gone | `silentsilo-extract`: files, trash to one side, passwords as CSV, attachments; `--password` for a silo with an unlock password |
 | Local index corrupt beyond both snapshots | `vault_repair_from_storage`, offered by the unlock screen, in place, blobs kept |
 | Device below the compaction horizon | `vault_rebuild_from_snapshot` (any copy that holds one), fresh device id |
-| Device rotated away | `needs_rejoin`: remove and rejoin with a current credential |
+| Device rotated away | `needs_rejoin`: set up again in place with a current credential (`rejoin_in_place`), unsent changes kept |
 | Bit rot in a copy | `vault_verify` deep read finds and names it, and `repair_from` puts proven bytes back from another copy or the local cache ("Repairing a copy"). The pass itself does not: `restore_missing_blobs` puts back only objects that are gone: a damaged one has the right key and size, so every pass takes it as present |
 
 ## Looks wrong, is deliberate

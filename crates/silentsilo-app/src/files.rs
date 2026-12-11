@@ -102,29 +102,7 @@ pub async fn decrypt_to_file(
     let root = &silo.path;
     let blob_path = silentsilo_vault::VaultPaths::new(root.clone()).blob_path(file.blob_id);
     if !blob_path.is_file() {
-        let configured = host.targets(silo.id);
-        let every_target: Vec<Uuid> = configured.iter().map(|t| t.config.target_id()).collect();
-        let targets: Vec<(Uuid, Box<dyn ObjectStore>)> = configured
-            .into_iter()
-            .filter_map(|t| {
-                let id = t.config.target_id();
-                t.config.open().ok().map(|store| (id, store))
-            })
-            .collect();
-        if targets.is_empty() {
-            return Err(silentsilo_core::coded!(
-                "err.file_not_here_no_storage",
-                "This file isn't on this device, and no backup storage is connected."
-            )
-            .into());
-        }
-        let stores: Vec<(Uuid, &dyn ObjectStore)> =
-            targets.iter().map(|(id, t)| (*id, &**t)).collect();
-        let every_copy = stores.len() == every_target.len();
-        silentsilo_sync::fetch_blob_from_targets(&stores, root, file.blob_id, every_copy)
-            .await
-            .map_err(|e| format!("could not download the file content: {e}"))?;
-        let _ = silentsilo_vault::settle_blob_delivery(root, &every_target);
+        fetch_into_cache(host, silo, file.blob_id).await?;
     }
 
     let key = silentsilo_crypto::unwrap_content_key(&wrapped, &kek).map_err(|_| {
@@ -138,9 +116,49 @@ pub async fn decrypt_to_file(
     if let Err(e) = silentsilo_crypto::decrypt_file(&blob_path, dest, &key, file.blob_id, recorded)
     {
         let _ = std::fs::remove_file(dest);
-        return Err(e.to_string());
+        // The cached bytes may be what is wrong: a power cut kept a blob's
+        // name over bytes that never reached the disk. Fetched again from a
+        // copy, which replaces the cached file only once whole and checked,
+        // so a cache that is this content's only home is never thrown away.
+        if fetch_into_cache(host, silo, file.blob_id).await.is_err() {
+            return Err(e.to_string());
+        }
+        if let Err(e) =
+            silentsilo_crypto::decrypt_file(&blob_path, dest, &key, file.blob_id, recorded)
+        {
+            let _ = std::fs::remove_file(dest);
+            return Err(e.to_string());
+        }
     }
     Ok(file)
+}
+
+/// Brings one blob into this device's cache from whichever copy holds it.
+async fn fetch_into_cache(host: &dyn Host, silo: &SiloEntry, blob_id: Uuid) -> Result<(), String> {
+    let root = &silo.path;
+    let configured = host.targets(silo.id);
+    let every_target: Vec<Uuid> = configured.iter().map(|t| t.config.target_id()).collect();
+    let targets: Vec<(Uuid, Box<dyn ObjectStore>)> = configured
+        .into_iter()
+        .filter_map(|t| {
+            let id = t.config.target_id();
+            t.config.open().ok().map(|store| (id, store))
+        })
+        .collect();
+    if targets.is_empty() {
+        return Err(silentsilo_core::coded!(
+            "err.file_not_here_no_storage",
+            "This file isn't on this device, and no backup storage is connected."
+        )
+        .into());
+    }
+    let stores: Vec<(Uuid, &dyn ObjectStore)> = targets.iter().map(|(id, t)| (*id, &**t)).collect();
+    let every_copy = stores.len() == every_target.len();
+    silentsilo_sync::fetch_blob_from_targets(&stores, root, blob_id, every_copy)
+        .await
+        .map_err(|e| format!("could not download the file content: {e}"))?;
+    let _ = silentsilo_vault::settle_blob_delivery(root, &every_target);
+    Ok(())
 }
 
 /// [`import_file`] as a new file whatever is in the folder: a name a live

@@ -148,6 +148,13 @@ fn args() -> Args {
         }
     }
     assert!(!args.work.as_os_str().is_empty(), "--work is required");
+    // One spelling of the path whatever was typed: the core keys a silo's
+    // cache by its path, so "D:/x" and "D:\x" were two caches, and a segment
+    // started the other way forgot what the last one had not sent yet.
+    #[cfg(windows)]
+    {
+        args.work = PathBuf::from(args.work.to_string_lossy().replace('/', "\\"));
+    }
     args
 }
 
@@ -271,17 +278,34 @@ struct Progress {
     complete: bool,
 }
 
+/// Where the run stands; a fresh run without the file. A file that will not
+/// read stops the run: taken for a fresh one, it set the clock back to day
+/// 0 under a silo months older (a power cut once left it zeros).
 fn load_progress(work: &Path) -> Progress {
-    std::fs::read(work.join(PROGRESS_FILE))
-        .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default()
+    let path = work.join(PROGRESS_FILE);
+    let Ok(raw) = std::fs::read(&path) else {
+        return Progress::default();
+    };
+    serde_json::from_slice(&raw).unwrap_or_else(|e| {
+        eprintln!(
+            "{} does not read ({e}); put it right by hand: sim_secs is in {}",
+            path.display(),
+            CLOCK_FILE
+        );
+        std::process::exit(3);
+    })
 }
 
 /// Written whole and renamed into place, so a stop mid-write loses nothing.
 fn save_atomically(path: &Path, bytes: &[u8]) {
     let part = path.with_extension("part");
-    std::fs::write(&part, bytes).unwrap();
+    {
+        let mut file = std::fs::File::create(&part).unwrap();
+        file.write_all(bytes).unwrap();
+        // On disk before the rename: without it a power cut kept the new
+        // name over bytes never written.
+        file.sync_all().unwrap();
+    }
     std::fs::rename(&part, path).unwrap();
 }
 

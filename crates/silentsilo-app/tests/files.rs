@@ -188,3 +188,52 @@ async fn an_imported_file_reads_back_and_reaches_storage() {
             .is_some()
     );
 }
+
+/// Found by the soak, after a power cut: a blob downloaded into the cache
+/// just before it read as zeros (renamed before its bytes reached the
+/// disk), and the file would not open on that device though every copy held
+/// it whole. A cached blob that will not decrypt is fetched again.
+#[tokio::test]
+async fn a_cached_blob_that_reads_as_zeros_comes_again_from_storage() {
+    let storage = tempfile::tempdir().unwrap();
+    let host = OneTarget(BackupTarget {
+        config: StoreConfig::Folder {
+            path: storage.path().to_path_buf(),
+        },
+        label: String::new(),
+        role: TargetRole::Working,
+    });
+    let bytes: Vec<u8> = (0..50_000).map(|i| (i % 249) as u8).collect();
+    let a = device(Uuid::new_v4(), None, &host);
+    let file_id = import(&a, "doc.pdf", &bytes);
+    run_sync_pass(&a.state, &host, &a.silo).await.unwrap();
+
+    let keys = {
+        let s = a.state.sessions.lock().unwrap();
+        (s[&a.silo.id].dek.clone(), s[&a.silo.id].kek.clone())
+    };
+    let b = device(a.silo.id, Some(keys), &host);
+    run_sync_pass(&b.state, &host, &b.silo).await.unwrap();
+    let first = read_file(&b.state, &host, &b.silo, file_id, 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(first.bytes, bytes);
+
+    let blob_id = b.state.sessions.lock().unwrap()[&b.silo.id]
+        .conn
+        .query_row(
+            "SELECT blob_id FROM files WHERE id = ?1",
+            [file_id.to_string()],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap();
+    let cached = silentsilo_vault::VaultPaths::new(b.silo.path.clone())
+        .blob_path(Uuid::parse_str(&blob_id).unwrap());
+    let len = std::fs::metadata(&cached).unwrap().len() as usize;
+    std::fs::write(&cached, vec![0u8; len]).unwrap();
+
+    let again = read_file(&b.state, &host, &b.silo, file_id, 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(again.bytes, bytes);
+}

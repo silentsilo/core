@@ -836,12 +836,14 @@ fn open_ciphered(path: &Path, key: &[u8; 32]) -> Result<Connection, VaultError> 
     // Sorts and temporary tables in memory, never in a plain temp file.
     // A 64 MiB page cache: every page read from disk is decrypted and
     // checked, and at SQLite's 2 MiB default a 10,000-record history took
-    // 20 times longer to write.
+    // 20 times longer to write. `synchronous=FULL`: in WAL mode NORMAL keeps
+    // a commit through an app crash but not through a power cut, and a
+    // change the app had called saved was gone after one.
     conn.execute_batch(
         "PRAGMA temp_store=MEMORY;
          PRAGMA cache_size=-65536;
          PRAGMA journal_mode=WAL;
-         PRAGMA synchronous=NORMAL;
+         PRAGMA synchronous=FULL;
          PRAGMA busy_timeout=5000;
          PRAGMA foreign_keys=ON;",
     )?;
@@ -986,6 +988,21 @@ fn read_vault_id(conn: &Connection) -> Option<Uuid> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// Found by the soak, after a power cut: the last imports a device had
+    /// reported done were gone from its silo. In WAL mode `synchronous=NORMAL`
+    /// keeps a commit through an app crash, not through the machine stopping.
+    #[test]
+    fn a_commit_reaches_the_disk_before_it_returns() {
+        let dir = tempdir().unwrap();
+        let session =
+            VaultSession::provision(dir.path().join("silo"), Uuid::new_v4(), "secret").unwrap();
+        let level: i64 = session
+            .conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(level, 2, "synchronous=FULL");
+    }
 
     /// A session opened somewhere throwaway still writes outside it.
     ///

@@ -536,3 +536,119 @@ async fn a_code_turned_off_does_not_join_from_a_copy_that_kept_its_envelope() {
         .expect("joined with a code turned off");
     assert!(err.ends_with("err.code_turned_off"), "{err}");
 }
+
+/// The key was replaced on another device while B worked offline. B used
+/// to be told to remove the silo and set it up again, which lost that work;
+/// set up again where it is, B keeps it, content included.
+#[tokio::test]
+async fn a_rejoin_after_a_key_replacement_keeps_the_work_done_offline() {
+    let origin = origin().await;
+    let store = FolderStore::new(origin.storage.clone());
+    let b_dir = tempfile::tempdir().unwrap();
+    let root = b_dir.path().join("silo");
+    let b = join(&origin, root.clone()).await;
+
+    // B's offline work: a folder, and a file whose content is here alone.
+    let bytes: Vec<u8> = (0..40_000).map(|i| (i % 241) as u8).collect();
+    let (file_id, blob_id) = {
+        let vfs = Vfs::new(&b);
+        let top = vfs.root_folder_id().unwrap();
+        vfs.create_folder(top, "Offline on B").unwrap();
+        let source = b_dir.path().join("source");
+        std::fs::write(&source, &bytes).unwrap();
+        let blob_id = Uuid::new_v4();
+        let key = silentsilo_crypto::generate_content_key();
+        let blob_path = b.paths.blob_path(blob_id);
+        std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+        let sealed =
+            silentsilo_crypto::encrypt_file(&source, &blob_path, &key, Uuid::now_v7(), blob_id)
+                .unwrap();
+        silentsilo_vault::record_blob_present(&root, blob_id, sealed.size_bytes as i64, false)
+            .unwrap();
+        let file = vfs
+            .add_file(
+                top,
+                "notes.txt",
+                blob_id,
+                sealed.plain_bytes as i64,
+                &hex::encode(sealed.header.content_hash),
+                None,
+                &silentsilo_crypto::wrap_content_key(&key, &b.kek).unwrap(),
+            )
+            .unwrap();
+        (file.id, blob_id)
+    };
+
+    // A replaces the key, as the desktop does with storage: everything
+    // re-sealed under the new one and a new recovery code published.
+    let (old, kek) = (b.dek.clone(), b.kek.clone());
+    let new = silentsilo_crypto::generate_dek();
+    let outcome = silentsilo_sync::reseal_under_new_key(&store, &old, &new, &mut |_, _| {})
+        .await
+        .unwrap();
+    assert!(outcome.failed.is_empty());
+    let (new_code, envelope) = silentsilo_vault::create_recovery_envelope(&new, &kek).unwrap();
+    silentsilo_sync::push_recovery_envelope(&store, &envelope)
+        .await
+        .unwrap();
+
+    let unsent = silentsilo_app::flows::unsent_before_rejoin(&b).unwrap();
+    assert!(unsent.len() >= 2, "the folder and the file");
+    drop(b);
+    let joined = recovery_join_begin(&store, &new_code).await.unwrap();
+    let (b, kept) =
+        silentsilo_app::flows::rejoin_in_place(unsent, &store, &joined, root.clone(), "secret-b")
+            .await
+            .unwrap();
+
+    assert!(kept >= 2, "kept {kept}");
+    let names = folder_names(&b);
+    assert!(names.contains(&"Offline on B".to_string()), "{names:?}");
+    assert!(names.contains(&"From A".to_string()), "{names:?}");
+    // The content opens in the new silo: its key is under the content key,
+    // which a key replacement leaves as it was.
+    let vfs = Vfs::new(&b);
+    let wrapped = vfs.blob_key(file_id).unwrap();
+    let key = silentsilo_crypto::unwrap_content_key(&wrapped, &b.kek).unwrap();
+    let out = b_dir.path().join("out");
+    let hash = vfs.get_file(file_id).unwrap().content_hash.unwrap();
+    silentsilo_crypto::decrypt_file(&b.paths.blob_path(blob_id), &out, &key, blob_id, &hash)
+        .unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), bytes);
+    assert!(
+        !silentsilo_vfs::pending_ops(&b.conn).unwrap().is_empty(),
+        "the kept changes wait to be sent"
+    );
+    assert!(!root.with_extension("before-rejoin").exists());
+    assert!(!root.with_extension("rejoining").exists());
+}
+
+/// A rejoin that cannot make the new silo puts the old one back as it was.
+#[tokio::test]
+async fn a_rejoin_that_fails_leaves_the_old_silo_as_it_was() {
+    let origin = origin().await;
+    let store = FolderStore::new(origin.storage.clone());
+    let b_dir = tempfile::tempdir().unwrap();
+    let root = b_dir.path().join("silo");
+    let b = join(&origin, root.clone()).await;
+    {
+        let vfs = Vfs::new(&b);
+        vfs.create_folder(vfs.root_folder_id().unwrap(), "Offline on B")
+            .unwrap();
+    }
+    let dek = b.dek.clone();
+    let unsent = silentsilo_app::flows::unsent_before_rejoin(&b).unwrap();
+    drop(b);
+    let joined = recovery_join_begin(&store, &origin.code).await.unwrap();
+    // Storage with no silo in it: the new silo cannot be made.
+    let empty = tempfile::tempdir().unwrap();
+    let elsewhere = FolderStore::new(empty.path().to_path_buf());
+    let refused =
+        silentsilo_app::flows::rejoin_in_place(unsent, &elsewhere, &joined, root.clone(), "s")
+            .await;
+    assert!(refused.is_err());
+
+    let reopened =
+        VaultSession::open_with_dek(root.clone(), dek).expect("the old silo opens again");
+    assert!(folder_names(&reopened).contains(&"Offline on B".to_string()));
+}

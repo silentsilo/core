@@ -878,6 +878,160 @@ pub fn join_finish(
     Ok((session, meta))
 }
 
+/// What a device wrote that no copy took, read from its silo before it is
+/// set up again after its key was replaced on another device: the records,
+/// and the content only this device holds. [`rejoin_in_place`] writes them
+/// again on top of the new silo, as a rebuild keeps what was not sent.
+pub struct Unsent {
+    records: Vec<silentsilo_vfs::OpRecord>,
+    blobs: Vec<Uuid>,
+}
+
+impl Unsent {
+    /// How many changes would be written again.
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
+/// Reads what [`rejoin_in_place`] keeps, from a silo still open, and seals
+/// its current state into `vault.db.enc`: a rejoin that fails puts the old
+/// silo back, and it then opens from there with nothing lost.
+pub fn unsent_before_rejoin(session: &VaultSession) -> Result<Unsent, String> {
+    let records = silentsilo_vfs::undelivered_own_ops(&session.conn).map_err(|e| e.to_string())?;
+    let blobs = silentsilo_vault::list_unsynced_blob_ids(&session.paths.root);
+    session.backup_locally().map_err(|e| e.to_string())?;
+    Ok(Unsent { records, blobs })
+}
+
+/// Sets a silo up again from `store` where it already is, after its key was
+/// replaced on another device, keeping what this device had not sent.
+///
+/// The caller has read `unsent` and closed the old session. The new silo is
+/// made beside the old one from `join` (a current key or the recovery
+/// code), the content only the old one held and its activity-log queue are
+/// brought over, and its unsent changes are written again on top under the
+/// new silo's identity. Only then do the two trade places, two renames
+/// apart, so a stop at any earlier point leaves the old silo as it was and
+/// one after leaves the new one whole. Before this the apps said to remove
+/// the silo and set it up again from storage, which lost every change made
+/// offline since the key was replaced: a key replacement cost the work a
+/// compaction keeps. The content key never changes with the silo's key, so
+/// what was sealed for the old silo opens in the new one.
+pub async fn rejoin_in_place(
+    unsent: Unsent,
+    store: &dyn ObjectStore,
+    join: &RecoveryJoin,
+    root: PathBuf,
+    device_secret: &str,
+) -> Result<(VaultSession, usize), String> {
+    let beside = |suffix: &str| {
+        let mut path = root.clone().into_os_string();
+        path.push(suffix);
+        PathBuf::from(path)
+    };
+    let staging = beside(".rejoining");
+    let aside = beside(".before-rejoin");
+    // What an earlier rejoin stopped part way left behind.
+    for leftover in [&staging, &aside] {
+        if leftover.exists() {
+            std::fs::remove_dir_all(leftover).map_err(|e| e.to_string())?;
+        }
+    }
+    let made = async {
+        let session = recovery_join_provision(store, join, staging.clone(), device_secret).await?;
+        let plan = sync::fetch_join_plan_reporting(store, join.dek(), &mut |_, _| {})
+            .await
+            .map_err(|e| e.to_string())?;
+        join_finish(session, plan).map(|(session, _)| session)
+    }
+    .await;
+    let session = match made {
+        Ok(session) => session,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            silentsilo_vault::wipe_machine_state(&staging);
+            return Err(e);
+        }
+    };
+
+    // Into the new silo while it is still beside the old one.
+    let old = silentsilo_vault::VaultPaths::new(root.clone());
+    let mut carried = Vec::new();
+    for blob in &unsent.blobs {
+        let from = old.blob_path(*blob);
+        let to = session.paths.blob_path(*blob);
+        if !from.is_file() || to.is_file() {
+            continue;
+        }
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let size = std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&to)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| e.to_string())?;
+        carried.push((*blob, size as i64));
+    }
+    let queue = root.join("audit-queue");
+    if queue.is_dir() && !staging.join("audit-queue").exists() {
+        copy_tree(&queue, &staging.join("audit-queue")).map_err(|e| e.to_string())?;
+    }
+    let known = silentsilo_vfs::all_op_ids(&session.conn).map_err(|e| e.to_string())?;
+    let mut kept = 0;
+    for record in unsent.records {
+        if known.contains(&record.op_id) {
+            continue;
+        }
+        if let silentsilo_vfs::OpBody::Known(op) = record.op
+            && silentsilo_vfs::emit(&session.conn, op).is_ok()
+        {
+            kept += 1;
+        }
+    }
+    session.backup_locally().map_err(|e| e.to_string())?;
+    let dek = session.dek.clone();
+    drop(session);
+    // The working copy and cache are keyed by the folder's path: the new
+    // silo starts from its sealed state under the old one's name.
+    silentsilo_vault::wipe_machine_state(&staging);
+    silentsilo_vault::wipe_machine_state(&root);
+
+    silentsilo_core::rename_with_retry(&root, &aside).map_err(|e| e.to_string())?;
+    if let Err(e) = silentsilo_core::rename_with_retry(&staging, &root) {
+        let _ = silentsilo_core::rename_with_retry(&aside, &root);
+        return Err(e.to_string());
+    }
+    let session = VaultSession::open_with_dek(root.clone(), dek).map_err(|e| e.to_string())?;
+    for (blob, size) in carried {
+        silentsilo_vault::record_blob_present(&root, blob, size, false)
+            .map_err(|e| e.to_string())?;
+    }
+    let _ = std::fs::remove_dir_all(&aside);
+    Ok((session, kept))
+}
+
+/// Copies a folder and everything under it.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
 /// The recovery envelope for a silo on this device: the local copy, or the
 /// store's when this device joined after the code was created.
 pub async fn recovery_envelope_for(

@@ -1968,6 +1968,15 @@ pub async fn fetch_blob(
     let size = std::fs::metadata(&temp_path)
         .map_err(|e| SyncError::Vault(e.to_string()))?
         .len() as i64;
+    // On disk before it takes the name: a power cut after the rename left
+    // the name over bytes that never reached the disk, zeros where the blob
+    // was, on the one device that had fetched it.
+    // Opened for writing: Windows flushes nothing through a read-only handle.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&temp_path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| SyncError::Vault(e.to_string()))?;
     silentsilo_core::rename_with_retry(&temp_path, &final_path)
         .map_err(|e| SyncError::Vault(e.to_string()))?;
     // Not marked evictable here, even though it plainly exists on the
