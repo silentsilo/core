@@ -1,16 +1,27 @@
 //! A software authenticator on the other end of each link. Its side of the
 //! protocol is written out here rather than borrowed from the client, so a
 //! mistake in one is not simply mirrored by the other.
+//!
+//! With the `soft-key` feature (debug builds only) [`SoftKey::fixed`] is the
+//! security key of the phone's end-to-end tests: an emulator has no NFC and
+//! no USB port to put one in.
+
+// Most of it serves this crate's tests; the feature reaches only `fixed`.
+#![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::VecDeque;
 
-use super::hid::{Hid, REPORT_LEN, Reports};
-use super::nfc::{Apdu, Nfc};
+#[cfg(test)]
+use super::hid::Hid;
+use super::hid::{REPORT_LEN, Reports};
+use super::nfc::Apdu;
+#[cfg(test)]
+use super::nfc::Nfc;
 use super::*;
 
 const VAULT: &str = "0198b7e2-5a3c-7d10-9c1e-3f2a4b5c6d7e";
 
-pub(crate) struct SoftKey {
+pub struct SoftKey {
     protocols: Vec<i64>,
     pub(crate) pin: Option<String>,
     max_list: usize,
@@ -22,7 +33,13 @@ pub(crate) struct SoftKey {
     pub(crate) always_uv: bool,
     /// Assertions answered, for tests that count them.
     pub(crate) assertions: usize,
+    /// For [`SoftKey::fixed`]: what its credentials are derived from.
+    seed: Option<[u8; 32]>,
 }
+
+/// The fixed key's secret. Public by design: a silo enrolled with this key is
+/// open to anyone who reads this file, which is why it never leaves a test.
+const SEED: &[u8; 32] = b"silentsilo-test-soft-key-0000001";
 
 impl SoftKey {
     pub(crate) fn new(protocols: &[i64]) -> Self {
@@ -35,7 +52,30 @@ impl SoftKey {
             token: random_bytes(),
             always_uv: false,
             assertions: 0,
+            seed: None,
         }
+    }
+
+    /// One key carried between devices: every instance knows the
+    /// credentials any instance made, since each id carries a tag of the
+    /// fixed secret and its `CredRandom` is derived from the id. Its PIN is
+    /// [`SoftKey::FIXED_PIN`]: the phone enrols only a key that has one.
+    pub fn fixed() -> Self {
+        Self {
+            seed: Some(*SEED),
+            pin: Some(Self::FIXED_PIN.into()),
+            ..Self::new(&[2, 1])
+        }
+    }
+
+    pub const FIXED_PIN: &str = "1234";
+
+    /// The id's `CredRandom`, when the id is one a fixed key made.
+    fn derived(&self, id: &[u8]) -> Option<[u8; 32]> {
+        let seed = self.seed?;
+        let (nonce, tag) = id.split_at_checked(16)?;
+        let expected = Self::hmac(&seed, &[b"id".as_slice(), nonce].concat());
+        (tag == &expected[..16]).then(|| Self::hmac(&seed, &[b"cred".as_slice(), id].concat()))
     }
 
     /// The key's keys for protocol `p`, from the platform's COSE key.
@@ -181,8 +221,16 @@ impl SoftKey {
                 }
                 let wants = entry(get(6).unwrap(), &text("hmac-secret")).and_then(Value::as_bool);
                 assert_eq!(wants, Some(true));
-                let id = random_bytes::<48>().to_vec();
-                self.credentials.push((id.clone(), random_bytes()));
+                let id = match self.seed {
+                    Some(seed) => {
+                        let nonce = random_bytes::<16>();
+                        let tag = Self::hmac(&seed, &[b"id".as_slice(), &nonce].concat());
+                        [&nonce[..], &tag[..16]].concat()
+                    }
+                    None => random_bytes::<48>().to_vec(),
+                };
+                let cred_random = self.derived(&id).unwrap_or_else(random_bytes);
+                self.credentials.push((id.clone(), cred_random));
                 let mut data = sha256(rp.as_bytes()).to_vec();
                 data.push(0x01 | 0x40 | 0x80);
                 data.extend_from_slice(&[0, 0, 0, 0]);
@@ -240,6 +288,7 @@ impl SoftKey {
                         .iter()
                         .find(|(known, _)| known == id)
                         .cloned()
+                        .or_else(|| Some((id.to_vec(), self.derived(id)?)))
                 });
                 let (id, cred_random) = found.ok_or(0x2Eu8)?;
                 let cred_random = Self::secret(&cred_random, verified);
@@ -295,12 +344,18 @@ impl SoftKey {
     }
 
     fn expected(&self, id: &[u8], verified: bool, prf: bool) -> [u8; 32] {
-        let (_, cred_random) = self.credentials.iter().find(|(k, _)| k == id).unwrap();
+        let cred_random = self
+            .credentials
+            .iter()
+            .find(|(k, _)| k == id)
+            .map(|(_, c)| *c)
+            .or_else(|| self.derived(id))
+            .unwrap();
         let mut salt = sha256(format!("silentsilo-dek-v1:{VAULT}").as_bytes());
         if prf {
             salt = sha256(&[b"WebAuthn PRF\x00".as_slice(), &salt].concat());
         }
-        *blake3::hash(&Self::hmac(&Self::secret(cred_random, verified), &salt)).as_bytes()
+        *blake3::hash(&Self::hmac(&Self::secret(&cred_random, verified), &salt)).as_bytes()
     }
 }
 
@@ -328,6 +383,24 @@ fn a_credential_made_here_unlocks_to_the_wrap_key_every_platform_derives() {
             "{protocols:?}"
         );
     }
+}
+
+#[test]
+fn a_fixed_key_opens_what_another_fixed_key_made() {
+    // Two phones, each with its own instance: one key carried between them.
+    let made = make_credential(&mut SoftKey::fixed(), VAULT, Some(SoftKey::FIXED_PIN)).unwrap();
+    let mut other = SoftKey::fixed();
+    let unlocked =
+        derive_unlock_material(&mut other, std::slice::from_ref(&made.credential_id), VAULT)
+            .unwrap();
+    assert_eq!(unlocked.credential_id, made.credential_id);
+    assert_eq!(
+        unlocked.wrap_key,
+        other.expected_wrap_key(&made.credential_id)
+    );
+    // A credential it did not make is still a stranger.
+    let stranger = vec![0xc1; 32];
+    assert!(derive_unlock_material(&mut other, &[stranger], VAULT).is_err());
 }
 
 /// Known answers taken from release 1.10.x for one fixed credential, through

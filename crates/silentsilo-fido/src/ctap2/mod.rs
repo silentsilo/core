@@ -772,8 +772,8 @@ fn parse_auth_data(raw: &[u8]) -> Result<AuthData, CtapError> {
     })
 }
 
-#[cfg(test)]
-pub(crate) mod soft_key;
+#[cfg(any(test, feature = "soft-key"))]
+pub mod soft_key;
 
 #[cfg(test)]
 mod tests {

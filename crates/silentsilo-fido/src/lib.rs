@@ -7,6 +7,8 @@
 // release build.
 #[cfg(all(feature = "test-authenticator", not(debug_assertions)))]
 compile_error!("the test authenticator is for debug builds only");
+#[cfg(all(feature = "soft-key", not(debug_assertions)))]
+compile_error!("the software security key is for debug builds only");
 
 /// A message a client translates: see `silentsilo_core::coded`. Local,
 /// since this crate does not depend on that one.
