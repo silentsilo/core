@@ -9,7 +9,7 @@ This repository has its own version line, separate from the desktop
 application's. A client pins a tag from here; the tag it pins is what its
 release notes should say.
 
-## [1.15.1] - a key check that fails sits out the pass
+## [1.15.1] - sync and snapshot fixes, S3 on iOS
 
 No format changes.
 
@@ -26,12 +26,19 @@ No format changes.
   every other device. Restoring a snapshot now gives such a row a restore
   record after its folder's trash record. No format change: the snapshot
   already said the row was out of the trash.
+- On iOS, S3 storage over HTTPS failed its certificate check: the S3
+  client looked for root certificates in files iOS does not have, and found
+  none. It now verifies with the platform, as on Android. WebDAV and the
+  cloud providers already did.
 
 ### Added
 
 - `silentsilo-fido`'s `soft-key` feature, debug builds only: a software
   security key over CTAP2 for the phone's end-to-end tests, which run on an
   emulator with no NFC and no USB port.
+- On the iOS simulator, which has no Secure Enclave, the phone key is a
+  keychain key under the same Face ID requirement, so the phone's
+  end-to-end tests run there. A simulator build cannot be shipped.
 
 ## [1.15.0] - durability and in-place rejoin
 
