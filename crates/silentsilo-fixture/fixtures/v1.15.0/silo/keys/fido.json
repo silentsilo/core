@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "data": {
+    "keys": [
+      {
+        "kind": "fido2",
+        "derivation": "hmac-secret-v1",
+        "policy": "",
+        "credential_id": "736f66742d6b65792d30",
+        "public_key": "",
+        "key_slot": 0,
+        "rp_id": "silentsilo.com",
+        "label": "Cheia de test",
+        "wrapped_dek": "5353454101d589d88c1ae5e545f95cf53daa7817c1f7636777a18ed140061cfc90aa69f9822125d44b7f1446a3db84b45ce2473256ae6ad92c69bd297ec1e2524c",
+        "platform": false,
+        "revoked": false
+      },
+      {
+        "kind": "secure-enclave",
+        "derivation": "ecdh-p256-hkdf-sha256-v1",
+        "policy": "",
+        "credential_id": "666978747572652d656e636c6176653104e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+        "public_key": "",
+        "key_slot": 1,
+        "rp_id": "silentsilo.com",
+        "label": "MacBook Touch ID",
+        "wrapped_dek": "5353454101b368d0dc5994019d8a93fad703bdba0dc8b7c138b5c7da1af3390ea20311f40f5190e335d1c5c99cb29448d5acf1762340cf419a070bd592d8b0cab3",
+        "platform": true,
+        "revoked": false
+      },
+      {
+        "kind": "android-keystore",
+        "derivation": "keystore-aes-256-gcm-v1",
+        "policy": "",
+        "credential_id": "666978747572652d6b657973746f7265a5a5a5a5a5a5a5a5a5a5a5a55a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+        "public_key": "",
+        "key_slot": 2,
+        "rp_id": "silentsilo.com",
+        "label": "Telefonul Anei",
+        "wrapped_dek": "53534541017a10dc38e6bb4803fe98b4246df0ee1779e9d8b89f1862890d4f963944fdc5e705d87cdfe42bd0c82c4947b51a00aabb793054f0bd0bcd66d0c87e83",
+        "platform": true,
+        "revoked": false,
+        "unconfirmed": true
+      },
+      {
+        "kind": "secure-enclave",
+        "derivation": "ecdh-p256-hkdf-sha256-v2",
+        "policy": "",
+        "credential_id": "666978747572652d656e636c76322d3104e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6",
+        "public_key": "",
+        "key_slot": 3,
+        "rp_id": "silentsilo.com",
+        "label": "iPhone Face ID",
+        "wrapped_dek": "535345410191e7bcd4607d296689fb63354011035d893be56de8edc33cc332c527998c834240866692a8c30f9a2091db5cf9989b939a46fb56182f55610c90c609",
+        "platform": true,
+        "revoked": false
+      }
+    ]
+  }
+}

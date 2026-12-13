@@ -1191,6 +1191,11 @@ compacted twin, from the snapshot), and one line each for the policy, the
 role and the mark as this build reads them. Their `expected.txt` reads
 like `v1.13.0`'s.
 
+`v1.15.0` and its twin are the first whose snapshot carries `own_trash`:
+the same corpus, which trashes a file and a folder and brings one file
+back. The compacted twin's snapshot names the rows in the trash on their
+own. Their `expected.txt` reads like `v1.14.0`'s.
+
 `fixtures/SHA256SUMS` pins every byte of every fixture
 (`tests/fixture_sums.rs`, or `sha256sum -c` in that folder). A new fixture
 directory appends its lines, printed by `cargo run -p silentsilo-fixture --

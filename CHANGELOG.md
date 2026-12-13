@@ -9,14 +9,18 @@ This repository has its own version line, separate from the desktop
 application's. A client pins a tag from here; the tag it pins is what its
 release notes should say.
 
-## [Unreleased]
+## [1.15.0] - durability and in-place rejoin
 
 A snapshot gains an optional field, `own_trash`, left out when nothing is
 in the trash. `SNAPSHOT_VERSION` stays 1; earlier releases ignore the field
-(`silentsilo-fixture/tests/snapshot_own_trash.rs`).
+(`silentsilo-fixture/tests/snapshot_own_trash.rs`). Fixtures `v1.15.0` and
+`v1.15.0-compacted`.
 
 ### Fixed
 
+- After a power cut, imports the app had reported done could be gone: the
+  vault ran `synchronous=NORMAL` in WAL mode, which survives an app crash
+  but not a power cut. It now runs `synchronous=FULL`.
 - After a power cut, a blob a device had just downloaded could read as
   zeros, and the file would not open there though every copy held it. A
   download is now flushed to disk before it takes its name, and a cached
@@ -36,6 +40,10 @@ in the trash. `SNAPSHOT_VERSION` stays 1; earlier releases ignore the field
   chain again at 0 under the same id, and every device still holding the
   old records reported missing records on each pass. A compaction now
   notes the tip first, and the chain goes on from it.
+- On SFTP and WebDAV a pass could report a hole in another device's chain
+  that was not there, because a listing taken while that device uploads is
+  not a snapshot. A hole is now reported only when the next pass sees it
+  too (`chain_holes_seen` in `vault_meta`).
 
 ### Added
 
@@ -50,7 +58,9 @@ in the trash. `SNAPSHOT_VERSION` stays 1; earlier releases ignore the field
 - `silentsilo-soak`: a simulated clock (`--sim-days`, `--day-every`), runs
   resumable across segments (`progress.json`), checks that each file's
   newest earlier versions are on every copy and open, and that no
-  unreferenced blob outlives the sweep's grace.
+  unreferenced blob outlives the sweep's grace. Several copies per silo,
+  key replacement and rejoin, password changes, and a fault proxy
+  (`--faults`) that drops, refuses, cuts and stalls requests to storage.
 
 ## [1.14.1] - p521 advisory
 
