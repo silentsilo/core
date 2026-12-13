@@ -310,7 +310,9 @@ only it holds and seals its state; the new silo is made beside the old one,
 the content and the activity-log queue copied in, the records written again
 under the new identity, and only then do the folders trade places, so a stop
 before leaves the old silo whole and one after the new one. The content KEK
-does not change with a rotation, so content sealed before opens after. Before
+does not change with a rotation, so content sealed before opens after. Storage
+that now holds another silo reads to the pass the same way, so the rejoin
+refuses a join of another silo before it touches anything. Before
 core 1.15.0 the apps said to remove the silo and set it up again, which lost
 every change made offline since the key was replaced.
 
@@ -1168,7 +1170,12 @@ Read this before "fixing" any of it.
   (`keep_own_chain_tip`, in `vault_meta`), and the next record continues
   from it: before core 1.15.0 that device started again at 0 under the same id,
   and every device still holding its old records reported holes on each
-  pass. They go to the report
+  pass. A hole is reported only when the next pass finds it again (the
+  holes are kept in `vault_meta` as `chain_holes_seen`, and their chains are
+  walked again even if nothing new came from that device): SFTP and WebDAV
+  read a directory in pieces, so one listing can name a record and miss the
+  one before it, and before core 1.15.0 the app told the user to check
+  storage that had lost nothing. They go to the report
   as `chain_holes` and to the warnings. A tail cut off, or the newest
   snapshot deleted before a join, still needs the checkpoint.
 - **`derivation` on key envelopes decides more than it looks.** It shipped

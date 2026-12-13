@@ -393,6 +393,10 @@ const BLOB_WAIT_MAX_SECS: i64 = 6 * 60 * 60;
 /// about one copy, so they share one slot per blob.
 const ANY_COPY: Uuid = Uuid::nil();
 
+/// The holes in other devices' chains the last pass found, in `vault_meta`,
+/// one `device<TAB>hole` per line.
+const HOLES_SEEN: &str = "chain_holes_seen";
+
 impl AppState {
     fn blob_due(&self, target: Uuid, blob: Uuid, now: i64) -> bool {
         self.blob_waits
@@ -1934,10 +1938,58 @@ async fn pass(
                 host.warn("passwords", &format!("{id}: {e}"));
             }
         }
-        // Only the chains this pass added to: a whole-log walk on every
-        // pass would cost more than the pass.
-        chain_holes =
-            silentsilo_vfs::chain_holes(&session.conn, &devices).map_err(|e| e.to_string())?;
+        // Only the chains this pass added to, and those with a hole last
+        // time: a whole-log walk on every pass would cost more than the pass.
+        // A hole is reported once the next pass finds it too. SFTP and
+        // WebDAV list a directory in pieces, so one listing can name a record
+        // and miss the one before it, which the next listing brings.
+        let seen: Vec<(Uuid, String)> = session
+            .conn
+            .query_row(
+                "SELECT value FROM vault_meta WHERE key = ?1",
+                [HOLES_SEEN],
+                |r| r.get::<_, String>(0),
+            )
+            .map(|raw| {
+                raw.lines()
+                    .filter_map(|line| {
+                        let (device, hole) = line.split_once('\t')?;
+                        Some((device.parse().ok()?, hole.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut found: Vec<(Uuid, String)> = Vec::new();
+        let mut chains = devices.clone();
+        chains.extend(seen.iter().map(|(device, _)| *device));
+        chains.sort();
+        chains.dedup();
+        for device in chains {
+            for hole in
+                silentsilo_vfs::chain_holes(&session.conn, &[device]).map_err(|e| e.to_string())?
+            {
+                found.push((device, hole));
+            }
+        }
+        session
+            .conn
+            .execute(
+                "INSERT OR REPLACE INTO vault_meta(key, value) VALUES (?1, ?2)",
+                [
+                    HOLES_SEEN,
+                    &found
+                        .iter()
+                        .map(|(device, hole)| format!("{device}\t{hole}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        chain_holes = found
+            .iter()
+            .filter(|hole| seen.contains(hole))
+            .map(|(_, hole)| hole.clone())
+            .collect();
         if view_complete {
             // The listing's numbers are only names, and one planted far
             // ahead would mark this device as having received changes it

@@ -20,6 +20,10 @@ const ALLOWED: &[(&str, &str)] = &[
         "silentsilo-soak/src/main.rs",
         "the supervisor's own real time",
     ),
+    (
+        "silentsilo-soak/src/faults.rs",
+        "seeds the fault proxy's randomness",
+    ),
 ];
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {

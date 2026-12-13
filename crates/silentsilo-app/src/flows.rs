@@ -883,6 +883,7 @@ pub fn join_finish(
 /// and the content only this device holds. [`rejoin_in_place`] writes them
 /// again on top of the new silo, as a rebuild keeps what was not sent.
 pub struct Unsent {
+    vault_id: Uuid,
     records: Vec<silentsilo_vfs::OpRecord>,
     blobs: Vec<Uuid>,
 }
@@ -905,7 +906,11 @@ pub fn unsent_before_rejoin(session: &VaultSession) -> Result<Unsent, String> {
     let records = silentsilo_vfs::undelivered_own_ops(&session.conn).map_err(|e| e.to_string())?;
     let blobs = silentsilo_vault::list_unsynced_blob_ids(&session.paths.root);
     session.backup_locally().map_err(|e| e.to_string())?;
-    Ok(Unsent { records, blobs })
+    Ok(Unsent {
+        vault_id: session.vault_id,
+        records,
+        blobs,
+    })
 }
 
 /// Sets a silo up again from `store` where it already is, after its key was
@@ -934,6 +939,15 @@ pub async fn rejoin_in_place(
         path.push(suffix);
         PathBuf::from(path)
     };
+    // Storage that holds another silo reads to a pass like a key replaced
+    // elsewhere; joining it here would swap this silo for that one.
+    if join.vault_id != unsent.vault_id {
+        return Err(silentsilo_core::coded!(
+            "err.rejoin_other_silo",
+            "That backup storage holds another silo."
+        )
+        .into());
+    }
     let staging = beside(".rejoining");
     let aside = beside(".before-rejoin");
     // What an earlier rejoin stopped part way left behind.

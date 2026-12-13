@@ -5,8 +5,10 @@
 //! With the `sim-clock` feature, which only `silentsilo-soak` turns on, the
 //! clock runs ahead by the seconds written in the file that
 //! `SILENTSILO_SIM_CLOCK` names, so a long run can cover months of graces in
-//! hours. No shipped build has the feature, so nothing it reads can move a
-//! real silo's clock.
+//! hours. `SILENTSILO_SIM_SKEW`, in seconds and either sign, sets one
+//! device's clock off from the others, as a machine whose clock is wrong.
+//! No shipped build has the feature, so nothing it reads can move a real
+//! silo's clock.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,10 +20,13 @@ pub fn now() -> SystemTime {
 }
 
 /// The current time, as the domain sees it: the real clock plus the
-/// simulated offset.
+/// simulated offset and this device's skew.
 #[cfg(feature = "sim-clock")]
 pub fn now() -> SystemTime {
-    SystemTime::now() + std::time::Duration::from_secs(sim::offset())
+    let at = SystemTime::now() + std::time::Duration::from_secs(sim::offset());
+    let skew = sim::skew();
+    let by = std::time::Duration::from_secs(skew.unsigned_abs());
+    if skew >= 0 { at + by } else { at - by }
 }
 
 /// Seconds since the Unix epoch on [`now`].
@@ -52,6 +57,17 @@ mod sim {
 
     static FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
     static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+
+    /// This device's skew in seconds, fixed for the process.
+    pub(super) fn skew() -> i64 {
+        static SKEW: OnceLock<i64> = OnceLock::new();
+        *SKEW.get_or_init(|| {
+            std::env::var("SILENTSILO_SIM_SKEW")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0)
+        })
+    }
 
     /// The offset in seconds; 0 without the variable or a readable file.
     pub(super) fn offset() -> u64 {

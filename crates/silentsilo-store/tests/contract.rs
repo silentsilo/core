@@ -65,12 +65,16 @@ async fn sftp_store() -> Option<Box<dyn ObjectStore>> {
     Some(store)
 }
 
-async fn sftp_unchecked() -> Option<Box<dyn ObjectStore>> {
-    let host = std::env::var("SILENTSILO_TEST_SFTP_HOST").ok()?;
-    let port: u16 = std::env::var("SILENTSILO_TEST_SFTP_PORT")
+fn sftp_port() -> u16 {
+    std::env::var("SILENTSILO_TEST_SFTP_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
-        .unwrap_or(2222);
+        .unwrap_or(2222)
+}
+
+async fn sftp_unchecked() -> Option<Box<dyn ObjectStore>> {
+    let host = std::env::var("SILENTSILO_TEST_SFTP_HOST").ok()?;
+    let port = sftp_port();
     let fingerprint = probe_host_key(&host, port).await.ok()?;
 
     SftpStore::new(SftpConfig {
@@ -249,7 +253,7 @@ async fn sftp_refuses_a_server_whose_key_is_not_the_pinned_one() {
 
     let store = SftpStore::new(SftpConfig {
         host,
-        port: 2222,
+        port: sftp_port(),
         username: "silentsilo".into(),
         auth: SftpAuth::Password {
             password: "silentsilo123".into(),

@@ -8,6 +8,8 @@
 //! silentsilo-soak run --work D:\soak [--storage storage.json] [--devices 3]
 //!                     [--hours 48] [--kill-every 300] [--check-every 3600]
 //!                     [--min-free-gb 20] [--sim-days 90] [--day-every 600]
+//!                     [--copies 1] [--rotate-every K] [--faults]
+//!                     [--skew-hours H] [--old N=<exe>] [--small-disk <dir>]
 //! ```
 //!
 //! With `--sim-days`, every device runs on a simulated clock that moves a day
@@ -26,8 +28,9 @@
 //!
 //! With `--rotate-every K` (one copy only), device 0 replaces the silo's
 //! key after every K-th check that left nobody out, the way the desktop
-//! does, and the others rejoin with the key when their pass says so. Every
-//! file must still open on every device after.
+//! does, and the others rejoin in place with the key when their pass says
+//! so, keeping the changes they made before noticing. Every file must still
+//! open on every device after, and nothing they added may be lost.
 //!
 //! Besides what survives, every check asks each file's newest earlier
 //! versions, as many as the smallest count the silo was ever set to keep, to
@@ -37,6 +40,23 @@
 //! to the targets in that file, a JSON list of storage settings as the app
 //! saves them, which is how it runs against a real bucket. That file holds
 //! credentials: keep it outside any repository.
+//!
+//! With `--faults` (and `--storage`), each server is reached through a proxy
+//! that drops connections, answers 503, cuts transfers part way, stalls,
+//! and goes down for a while now and then; calm during checks and key
+//! replacements. Devices retry as the app does.
+//!
+//! With `--skew-hours H`, each working device's clock is off by up to H
+//! hours either way, drawn again at every start.
+//!
+//! With `--small-disk <dir>` (a small volume of its own), each device's
+//! silo and cache live there, and the disk is filled to the last bytes now
+//! and then for a minute or two; emptied for checks.
+//!
+//! With `--old N=<exe>`, device N runs a released build of this tool, from
+//! the core tag it was built at, beside the current ones: a fleet where
+//! one device has not updated. On the real clock, one copy, no key
+//! replacement; device 0 stays current.
 //!
 //! Every third check leaves the last device out while the first compacts, so
 //! it comes back behind the horizon and rebuilds with its offline work.
@@ -49,6 +69,8 @@
 //!
 //! The device key is a fixed wrap key, the way the tests open a silo, so no
 //! security key or Windows Hello is needed.
+
+mod faults;
 
 use std::collections::{BTreeSet, HashSet};
 use std::io::Write;
@@ -102,6 +124,10 @@ struct Args {
     /// For a settle: the password every device must hold now ("" for none).
     password: Option<String>,
     rotate_every: u64,
+    faults: bool,
+    skew_hours: u64,
+    old: std::collections::BTreeMap<usize, PathBuf>,
+    small_disk: Option<PathBuf>,
 }
 
 fn args() -> Args {
@@ -124,6 +150,10 @@ fn args() -> Args {
         copies: 1,
         password: None,
         rotate_every: 0,
+        faults: false,
+        skew_hours: 0,
+        old: Default::default(),
+        small_disk: None,
     };
     while let Some(flag) = raw.next() {
         let mut value = || raw.next().unwrap_or_else(|| panic!("{flag} needs a value"));
@@ -137,6 +167,17 @@ fn args() -> Args {
             "--min-free-gb" => args.min_free_gb = value().parse().expect("a number"),
             "--n" => args.n = value().parse().expect("a number"),
             "--compact" => args.out = true,
+            "--faults" => args.faults = true,
+            "--skew-hours" => args.skew_hours = value().parse().expect("a number of hours"),
+            "--small-disk" => args.small_disk = Some(PathBuf::from(value())),
+            "--old" => {
+                let raw = value();
+                let (n, exe) = raw
+                    .split_once('=')
+                    .expect("--old N=<path to a released build>");
+                args.old
+                    .insert(n.parse().expect("a device number"), PathBuf::from(exe));
+            }
             "--name" => args.name = value(),
             "--sim-days" => args.sim_days = value().parse().expect("a number of days"),
             "--day-every" => args.day_every = value().parse().expect("seconds"),
@@ -180,6 +221,21 @@ fn main() {
 struct Silo {
     vault_id: Uuid,
     targets: Vec<StoreConfig>,
+    /// With `--faults`, the proxies the targets go through.
+    #[serde(default)]
+    proxies: Vec<faults::Proxy>,
+    /// With `--skew-hours`, how far each working device's clock may be off,
+    /// drawn again every time it starts.
+    #[serde(default)]
+    skew_hours: u64,
+    /// With `--old`, the devices that run a released build of this tool,
+    /// and where it is.
+    #[serde(default)]
+    old: std::collections::BTreeMap<usize, PathBuf>,
+    /// With `--small-disk`, the small volume the devices' silos and caches
+    /// are on, filled now and then.
+    #[serde(default)]
+    small_disk: Option<PathBuf>,
 }
 
 fn silo_file(work: &Path) -> PathBuf {
@@ -355,18 +411,73 @@ fn report(work: &Path, line: &str) {
     writeln!(file, "{line}").unwrap();
 }
 
+/// Puts each device's silo and machine cache on `small` through junctions,
+/// keeping its ledger, picture and log on the work disk: what the check
+/// reads is not what fills up.
+fn on_small_disk(work: &Path, small: &Path, devices: usize) {
+    for n in 0..devices {
+        let dev = work.join(format!("dev-{n}"));
+        std::fs::create_dir_all(&dev).unwrap();
+        for part in ["silo", "local"] {
+            let link = dev.join(part);
+            if link.exists() {
+                continue;
+            }
+            let target = small.join(format!("dev-{n}")).join(part);
+            std::fs::create_dir_all(&target).unwrap();
+            // mklink takes backslashes only.
+            let windows = |p: &Path| p.to_string_lossy().replace('/', "\\");
+            let made = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(windows(&link))
+                .arg(windows(&target))
+                .output()
+                .expect("mklink runs");
+            assert!(
+                made.status.success(),
+                "a junction for {link:?}: {}",
+                String::from_utf8_lossy(&made.stdout)
+            );
+        }
+    }
+}
+
 fn spawn(work: &Path, command: &str, n: usize, extra: &[&str]) -> Child {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(work.join(format!("dev-{n}.log")))
         .unwrap();
-    Command::new(std::env::current_exe().unwrap())
+    // A working device's clock off by up to the run's skew, either way,
+    // and differently each start, as a clock someone corrected.
+    let span = load_silo(work).skew_hours * 3600;
+    let skew = match (command, span) {
+        ("device", 1..) => (Rng::seeded().below(2 * span + 1) as i64) - span as i64,
+        _ => 0,
+    };
+    if skew != 0 {
+        let mut log = &log;
+        let _ = writeln!(log, "clock off by {skew}s this start");
+    }
+    // A released build knows only the flags it was born with.
+    let (exe, extra): (PathBuf, Vec<&str>) = match load_silo(work).old.get(&n) {
+        Some(exe) => (
+            exe.clone(),
+            extra
+                .iter()
+                .copied()
+                .filter(|a| *a == "--compact")
+                .collect(),
+        ),
+        None => (std::env::current_exe().unwrap(), extra.to_vec()),
+    };
+    Command::new(exe)
         .args([command, "--work"])
         .arg(work)
         .args(["--n", &n.to_string()])
         .args(extra)
         .env("SILENTSILO_SIM_CLOCK", work.join(CLOCK_FILE))
+        .env("SILENTSILO_SIM_SKEW", skew.to_string())
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .spawn()
@@ -377,7 +488,7 @@ fn supervise(args: &Args) {
     let work = &args.work;
     std::fs::create_dir_all(work).unwrap();
     if !silo_file(work).exists() {
-        let targets = match &args.storage {
+        let targets: Vec<StoreConfig> = match &args.storage {
             Some(path) => serde_json::from_slice(&std::fs::read(path).unwrap())
                 .expect("a JSON list of storage settings"),
             None => (0..args.copies.max(1))
@@ -391,14 +502,49 @@ fn supervise(args: &Args) {
                 })
                 .collect(),
         };
+        let (targets, proxies) = if args.faults {
+            assert!(
+                args.storage.is_some(),
+                "--faults needs --storage: a folder has no network"
+            );
+            let routed: Vec<_> = targets.into_iter().map(faults::route).collect();
+            let proxies = routed.iter().filter_map(|(_, p)| p.clone()).collect();
+            (routed.into_iter().map(|(c, _)| c).collect(), proxies)
+        } else {
+            (targets, Vec::new())
+        };
         let silo = Silo {
             vault_id: Uuid::new_v4(),
             targets,
+            proxies,
+            skew_hours: args.skew_hours,
+            old: args.old.clone(),
+            small_disk: args.small_disk.clone(),
         };
         std::fs::write(silo_file(work), serde_json::to_vec_pretty(&silo).unwrap()).unwrap();
         report(work, &format!("new silo {}", silo.vault_id));
     }
 
+    faults::start(&load_silo(work).proxies);
+    if let Some(small) = load_silo(work).small_disk {
+        assert!(
+            args.rotate_every == 0,
+            "--small-disk: a rejoin renames the silo beside itself, which a junction to \
+             another volume does not survive"
+        );
+        on_small_disk(work, &small, args.devices);
+        faults::fill(small);
+    }
+    let old = load_silo(work).old;
+    assert!(
+        old.is_empty()
+            || (!old.contains_key(&0)
+                && args.sim_days == 0
+                && args.rotate_every == 0
+                && args.copies == 1),
+        "--old: device 0 stays current, and a released build has no simulated clock, \
+         key replacement or several copies to take part in"
+    );
     assert!(
         args.rotate_every == 0 || load_silo(work).targets.len() == 1,
         "--rotate-every needs a silo with one copy: a copy the rotating device does not reach \
@@ -463,6 +609,13 @@ fn supervise(args: &Args) {
     // The first device makes the silo; the others join once it is there.
     children[0] = Some(spawn(work, "device", 0, &[]));
     while !work.join("dev-0").join("ready").exists() {
+        if let Some(Ok(Some(status))) = children[0].as_mut().map(|c| c.try_wait()) {
+            report(
+                work,
+                &format!("device 0 FAILED setting the silo up ({status}), see dev-0.log"),
+            );
+            std::process::exit(1);
+        }
         std::thread::sleep(Duration::from_millis(500));
     }
     let mut next_kill = Instant::now() + Duration::from_secs(rng.below(args.kill_every) + 1);
@@ -499,6 +652,25 @@ fn supervise(args: &Args) {
             report(work, &format!("day {}", progress.sim_secs / DAY));
             reached = progress.sim_secs >= target;
             next_day = Instant::now() + Duration::from_secs(args.day_every);
+        }
+        // A device runs until it is killed, so one that stopped on its own
+        // failed, and would sit out the rest unnoticed.
+        let stopped = children.iter_mut().enumerate().find_map(|(n, child)| {
+            let status = child.as_mut()?.try_wait().ok()??;
+            Some((n, status))
+        });
+        if let Some((n, status)) = stopped {
+            for child in children.iter_mut() {
+                if let Some(mut c) = child.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+            report(
+                work,
+                &format!("device {n} FAILED: stopped on its own ({status}), see dev-{n}.log"),
+            );
+            std::process::exit(1);
         }
         for (n, child) in children.iter_mut().enumerate() {
             if child.is_none() && Instant::now() >= asleep_until[n] {
@@ -546,9 +718,12 @@ fn supervise(args: &Args) {
                 && left_out.is_none()
                 && checks.is_multiple_of(args.rotate_every)
             {
-                let ok = spawn(work, "rotate", 0, &[])
-                    .wait()
-                    .is_ok_and(|s| s.success());
+                let ok = {
+                    let _calm = faults::calm();
+                    spawn(work, "rotate", 0, &[])
+                        .wait()
+                        .is_ok_and(|s| s.success())
+                };
                 if !ok {
                     report(
                         work,
@@ -639,9 +814,66 @@ fn free_bytes(path: &Path) -> Option<u64> {
     Some(stat.f_bavail as u64 * stat.f_frsize as u64)
 }
 
+/// Content the left-out device added and holds, which the others may not
+/// open yet: a pass sends records before content, and the check can stop
+/// it between the two. Asked again once that device is back.
+fn content_on_left_out(work: &Path, left_out: Option<usize>, seen: &Picture) -> HashSet<String> {
+    let Some(n) = left_out else {
+        return HashSet::new();
+    };
+    let dir = work.join(format!("dev-{n}"));
+    let added: HashSet<String> = std::fs::read_to_string(dir.join("ledger.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| match serde_json::from_str::<Ledger>(l) {
+            Ok(Ledger::Added { hash }) => Some(hash),
+            _ => None,
+        })
+        .collect();
+    // "path blob hash trashed=n", and the path may hold spaces.
+    seen.files
+        .iter()
+        .filter_map(|line| {
+            let mut parts = line.rsplitn(4, ' ');
+            let (_, hash, blob) = (parts.next()?, parts.next()?, parts.next()?);
+            let held = dir.join("silo").join("blobs").join(format!("{blob}.sslo"));
+            (added.contains(hash) && held.is_file()).then(|| hash.to_string())
+        })
+        .collect()
+}
+
+/// Whether earlier version `blob` may still be only on the device left out:
+/// it added that content and holds it. Its record can go out before the
+/// content does, as a kill or a fault between the two leaves it.
+fn version_on_left_out(work: &Path, left_out: Option<usize>, seen: &Picture, blob: &str) -> bool {
+    let Some(n) = left_out else {
+        return false;
+    };
+    let dir = work.join(format!("dev-{n}"));
+    let Some(hash) = seen
+        .versions
+        .iter()
+        .find(|v| v.blob.to_string() == blob)
+        .map(|v| v.hash.clone())
+    else {
+        return false;
+    };
+    let added = std::fs::read_to_string(dir.join("ledger.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .any(|l| matches!(serde_json::from_str::<Ledger>(l), Ok(Ledger::Added { hash: h }) if h == hash));
+    added
+        && dir
+            .join("silo")
+            .join("blobs")
+            .join(format!("{blob}.sslo"))
+            .is_file()
+}
+
 /// Syncs every device until a round moves nothing, compacting first when
 /// one is left out, then compares what each shows and what the ledgers say.
 fn check(work: &Path, devices: usize, left_out: Option<usize>) -> Result<String, String> {
+    let _calm = faults::calm();
     // The fewest earlier versions the silo was ever set to keep: the ones
     // past it may have gone after a lower count, and rightly.
     let keep = (0..devices)
@@ -702,12 +934,21 @@ fn check(work: &Path, devices: usize, left_out: Option<usize>) -> Result<String,
         }
     }
     let first = &pictures[0];
+    let waiting = content_on_left_out(work, left_out, first);
     for (p, n) in pictures.iter().zip(&everyone) {
         if p.folders != first.folders || p.files != first.files || p.passwords != first.passwords {
             return Err(format!("device {n} shows something else than device 0"));
         }
-        if !p.unopened.is_empty() {
-            return Err(format!("device {n} cannot open {:?}", p.unopened));
+        let unopened: Vec<&String> = p
+            .unopened
+            .iter()
+            .filter(|u| {
+                let hash = u.split([' ', ':']).nth(1).unwrap_or_default();
+                !waiting.contains(hash)
+            })
+            .collect();
+        if !unopened.is_empty() {
+            return Err(format!("device {n} cannot open {unopened:?}"));
         }
     }
 
@@ -778,10 +1019,18 @@ fn check(work: &Path, devices: usize, left_out: Option<usize>) -> Result<String,
         }
     }
     for (p, n) in pictures.iter().zip(&everyone) {
-        if !p.unopened_versions.is_empty() {
+        // "file blob: why"
+        let unopened: Vec<&String> = p
+            .unopened_versions
+            .iter()
+            .filter(|u| {
+                let blob = u.split([' ', ':']).nth(1).unwrap_or_default();
+                !version_on_left_out(work, left_out, first, blob)
+            })
+            .collect();
+        if !unopened.is_empty() {
             return Err(format!(
-                "device {n} cannot open earlier versions {:?}",
-                p.unopened_versions
+                "device {n} cannot open earlier versions {unopened:?}"
             ));
         }
     }
@@ -792,30 +1041,74 @@ fn check(work: &Path, devices: usize, left_out: Option<usize>) -> Result<String,
         added.len(),
         left_out.map_or("none".to_string(), |n| format!("device {n}")),
         (now as u64).saturating_sub(real_secs()) / DAY,
-    ))
+    ) + &faults::summary())
 }
 
-/// The password the last unlock-password change left ("" for none), when
-/// that change is known to have happened. `None` before any change, or when
-/// the latest one was started and not seen to finish.
+/// A finished password change: when it started, the password, and what
+/// orders it (see [`Ledger::Password`]).
+type Change = (i64, Option<String>, Option<(i64, String)>);
+
+/// The password the unlock-password changes left ("" for none). `None`
+/// before any change, or when one started near the end was not seen to
+/// finish.
+///
+/// The winner is the change the devices settle on: the envelope dated last,
+/// and a removal covers every envelope dated up to its marker. When a change
+/// started does not order it: a password typed later can finish sealing
+/// first.
 fn expected_password(work: &Path, devices: usize) -> Option<String> {
-    let mut changes: Vec<(i64, Option<String>, bool)> = Vec::new();
+    let mut started: Vec<(i64, Option<String>)> = Vec::new();
+    let mut finished: Vec<Change> = Vec::new();
     for n in 0..devices {
         let Ok(raw) = std::fs::read_to_string(work.join(format!("dev-{n}")).join("ledger.jsonl"))
         else {
             continue;
         };
         for line in raw.lines() {
-            if let Ok(Ledger::Password { at, password, done }) = serde_json::from_str(line) {
-                changes.push((at, password, done));
+            if let Ok(Ledger::Password {
+                at,
+                password,
+                done,
+                dated,
+            }) = serde_json::from_str(line)
+            {
+                if done {
+                    finished.push((at, password, dated));
+                } else {
+                    started.push((at, password));
+                }
             }
         }
     }
-    let (at, password, _) = changes.iter().max_by_key(|(at, ..)| *at)?;
-    let finished = changes
-        .iter()
-        .any(|(a, p, done)| a == at && p == password && *done);
-    finished.then(|| password.clone().unwrap_or_default())
+    // A ledger from before `dated` orders by the start.
+    let order = |(at, password, dated): &Change| {
+        let (date, id) = dated.clone().unwrap_or((*at, String::new()));
+        (date, password.is_none(), id)
+    };
+    let winner = finished.iter().max_by_key(|c| order(c))?;
+    let date = order(winner).0;
+    // One not seen to finish may have left an envelope or a marker dated
+    // after the winner.
+    let open = started.iter().any(|(at, password)| {
+        !finished.iter().any(|(a, p, _)| a == at && p == password) && *at + DAY as i64 > date
+    });
+    (!open).then(|| winner.1.clone().unwrap_or_default())
+}
+
+/// The newest removal marker any copy shows, as the ledger orders it.
+async fn marker_date(
+    stores: &[Box<dyn silentsilo_store::ObjectStore>],
+    kek: &silentsilo_crypto::ContentKek,
+) -> Option<(i64, String)> {
+    let mut newest = None;
+    for store in stores {
+        if let Ok(Some(at)) =
+            silentsilo_sync::unlock_password::password_removed_at(&**store, kek).await
+        {
+            newest = newest.max(Some(at));
+        }
+    }
+    newest.map(|at| (at, String::new()))
 }
 
 /// The last time any device set `target` back to ordinary, by the ledgers.
@@ -837,6 +1130,27 @@ fn ordinary_since(work: &Path, target: Uuid) -> i64 {
 }
 
 /// Objects under `prefix` in a folder copy, by name.
+/// The objects under `prefix` on a copy, by name: listed from disk for a
+/// folder, asked of the server for the others.
+fn copy_objects(config: &StoreConfig, prefix: &str) -> Result<BTreeSet<String>, String> {
+    if let StoreConfig::Folder { path } = config {
+        return Ok(folder_objects(path, prefix));
+    }
+    let store = config.open().map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listed = runtime
+        .block_on(store.list(&format!("{prefix}/")))
+        .map_err(|e| format!("listing {prefix} on a copy: {e}"))?;
+    Ok(listed
+        .into_iter()
+        .filter_map(|o| Some(o.key.rsplit('/').next()?.to_string()))
+        .filter(|name| name.ends_with(".sslo"))
+        .collect())
+}
+
 fn folder_objects(path: &Path, prefix: &str) -> BTreeSet<String> {
     std::fs::read_dir(path.join(prefix))
         .map(|entries| {
@@ -853,9 +1167,8 @@ fn folder_objects(path: &Path, prefix: &str) -> BTreeSet<String> {
 /// stayed never-delete since the last check lost nothing in between; on an
 /// ordinary copy someone uses, a blob no settled device references is gone
 /// once the grace is over, counted from when it was first seen unreferenced
-/// there while the copy was ordinary. Folder copies only, the kind the
-/// supervisor can list itself. Answers how many unreferenced blobs are
-/// still within their grace.
+/// there while the copy was ordinary. Answers how many unreferenced blobs
+/// are still within their grace.
 fn sweep_check(work: &Path, pictures: &[Picture], now: i64) -> Result<usize, String> {
     if let Some(p) = pictures.iter().find(|p| p.islands) {
         return Err(format!(
@@ -888,9 +1201,6 @@ fn sweep_check(work: &Path, pictures: &[Picture], now: i64) -> Result<usize, Str
     let limit = (GRACE_DAYS + SLACK_DAYS) * DAY as i64;
     for config in load_silo(work).targets {
         let target = config.target_id();
-        let StoreConfig::Folder { path } = config else {
-            continue;
-        };
         let name = target.to_string();
         let seen: Vec<(bool, i64)> = pictures
             .iter()
@@ -912,12 +1222,13 @@ fn sweep_check(work: &Path, pictures: &[Picture], now: i64) -> Result<usize, Str
             .min()
             .unwrap_or(0)
             .max(ordinary_since(work, target));
-        let mut held = folder_objects(&path, "blobs");
+        let mut held = copy_objects(&config, "blobs")?;
         held.extend(
-            folder_objects(&path, "versions")
+            copy_objects(&config, "versions")?
                 .into_iter()
                 .map(|v| format!("versions/{v}")),
         );
+        let path = config.target_id();
 
         if never_delete {
             if let Some(before) = kept.get(&name)
@@ -999,11 +1310,15 @@ enum Ledger {
     Keep { n: usize },
     /// The unlock password set (`Some`) or removed (`None`) at `at`, by
     /// the simulated clock. Written before (`done: false`) and after: a
-    /// change with no second line may or may not have happened.
+    /// change with no second line may or may not have happened. The second
+    /// line carries what orders it against the others (`dated`): the new
+    /// envelope's date and id, or the removal marker's date.
     Password {
         at: i64,
         password: Option<String>,
         done: bool,
+        #[serde(default)]
+        dated: Option<(i64, String)>,
     },
     /// A copy about to be set back to ordinary at `at`: what it kept waits
     /// the whole grace from then. Written before, so a kill can only make
@@ -1115,20 +1430,33 @@ fn device(args: &Args, mode: Mode) {
 /// Sets this device up from copy 0 with the soak's key, as "Set up from
 /// backup storage" does.
 async fn join_with_key(host: &SoakHost, root: &Path) -> VaultSession {
-    let store = host.all[0].open().expect("the storage opens");
-    let offer = flows::key_join_begin(&*store)
-        .await
-        .expect("a silo to join");
-    let join = flows::key_join_open(&*store, &offer, KEY_ID, &WRAP)
-        .await
-        .expect("the key joins");
-    let session = flows::recovery_join_provision(&*store, &join, root.to_path_buf(), "secret")
-        .await
-        .expect("provisioned");
+    let mut tries = 0;
+    loop {
+        match try_join_with_key(host, root).await {
+            Ok(session) => return session,
+            Err(e) => {
+                tries += 1;
+                assert!(tries < 60, "the join kept failing: {e}");
+                eprintln!("join waits: {e}");
+                // What a failed join left, as the app clears it.
+                let _ = std::fs::remove_dir_all(root);
+                silentsilo_vault::wipe_machine_state(root);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+    }
+}
+
+async fn try_join_with_key(host: &SoakHost, root: &Path) -> Result<VaultSession, String> {
+    let store = host.all[0].open().map_err(|e| e.to_string())?;
+    let offer = flows::key_join_begin(&*store).await?;
+    let join = flows::key_join_open(&*store, &offer, KEY_ID, &WRAP).await?;
+    let session =
+        flows::recovery_join_provision(&*store, &join, root.to_path_buf(), "secret").await?;
     let plan = silentsilo_sync::fetch_join_plan_reporting(&*store, join.dek(), &mut |_, _| {})
         .await
-        .expect("a join plan");
-    flows::join_finish(session, plan).expect("joined").0
+        .map_err(|e| e.to_string())?;
+    Ok(flows::join_finish(session, plan)?.0)
 }
 
 impl Dev {
@@ -1144,6 +1472,17 @@ impl Dev {
                     .expect("the key opens the silo");
             session
         } else if n == 0 && !dir.join("ready").exists() {
+            // As when the place is added in the app: the check creates a
+            // folder that is not there yet, which a pass never does.
+            for config in &host.all {
+                let store = config.open().expect("the storage opens");
+                let mut tries = 0;
+                while let Err(e) = store.check().await {
+                    tries += 1;
+                    assert!(tries < 60, "the storage does not check: {e}");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
             let session = VaultSession::provision(root.clone(), silo.vault_id, "secret").unwrap();
             Vfs::new(&session).ensure_initialized().unwrap();
             let (_code, envelope) =
@@ -1188,25 +1527,44 @@ impl Dev {
 
     /// One pass, and the rebuild the app would ask for when it is behind.
     async fn pass(&self) -> usize {
+        self.pass_failing().await.0
+    }
+
+    /// A pass, and the copies it could not reach, each with why. Those are
+    /// written to the log too: a copy that fails every pass is a run that
+    /// tests nothing.
+    async fn pass_failing(&self) -> (usize, Vec<String>) {
         let report = match run_sync_pass(&self.state, &self.host, &self.silo).await {
             Ok(report) => report,
             Err(e) => {
                 eprintln!("pass failed: {e}");
-                return 0;
+                return (0, vec![e.to_string()]);
             }
         };
+        let failed: Vec<String> = report
+            .targets
+            .iter()
+            .filter_map(|t| Some(format!("{}: {}", t.label, t.failed.as_ref()?)))
+            .collect();
+        for why in &failed {
+            eprintln!("copy failed: {why}");
+        }
         if report.needs_rebuild {
             let kept = self.rebuild().await;
             println!("rebuilt behind a compaction, {kept} offline changes kept");
-            return 1;
+            return (1, failed);
         }
         if report.needs_rejoin {
-            self.rejoin().await;
-            println!("rejoined after a key change elsewhere");
-            return 1;
+            if let Some(kept) = self.rejoin().await {
+                println!("rejoined after a key change elsewhere, {kept} offline changes kept");
+            }
+            return (1, failed);
         }
         assert!(report.unreadable.is_empty(), "unreadable: {report:?}");
-        report.ops_pushed + report.ops_applied + report.blobs_uploaded
+        (
+            report.ops_pushed + report.ops_applied + report.blobs_uploaded,
+            failed,
+        )
     }
 
     async fn rebuild(&self) -> usize {
@@ -1224,7 +1582,10 @@ impl Dev {
                 best = Some(found);
             }
         }
-        let (snapshot, incoming) = best.expect("a snapshot to rebuild from");
+        let Some((snapshot, incoming)) = best else {
+            eprintln!("rebuild waits: no copy's snapshot could be read");
+            return 0;
+        };
         let mut sessions = self.state.sessions.lock().unwrap();
         let session = sessions.get_mut(&self.silo.id).unwrap();
         silentsilo_sync::apply_rebuild(&mut session.conn, &snapshot, incoming)
@@ -1235,13 +1596,23 @@ impl Dev {
     async fn work(&self, n: usize) {
         let mut rng = Rng::seeded();
         if n == 0 && !self.dir.join("ready").exists() {
-            self.pass().await;
+            // The others join from storage, so the silo has to be there
+            // first, on every copy.
+            let mut tries = 0;
+            loop {
+                let (_, failed) = self.pass_failing().await;
+                if failed.is_empty() {
+                    break;
+                }
+                tries += 1;
+                assert!(tries < 60, "the new silo reached no copy: {failed:?}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
             std::fs::write(self.dir.join("ready"), b"").unwrap();
         }
-        // A pass before any change: after a key replacement elsewhere it is
-        // what sends this device to rejoin, and a change made before that
-        // would go with the silo it rejoins over.
-        self.pass().await;
+        // No pass before the first change: after a key replacement elsewhere
+        // the changes made until a pass notices it are what the rejoin has
+        // to keep.
         let mut last_pass = Instant::now();
         let mut done = 0u64;
         loop {
@@ -1517,10 +1888,10 @@ impl Dev {
         picture.moved = moved;
         let scratch = self.dir.join("check");
         std::fs::create_dir_all(&scratch).unwrap();
-        for (id, _) in self.files(false) {
+        for (id, hash) in self.files(false) {
             let dest = scratch.join(id.to_string());
             if let Err(e) = decrypt_to_file(&self.state, &self.host, &self.silo, id, &dest).await {
-                picture.unopened.push(format!("{id}: {e}"));
+                picture.unopened.push(format!("{id} {hash}: {e}"));
             }
             let _ = std::fs::remove_file(&dest);
         }
@@ -1611,18 +1982,20 @@ impl Dev {
 
     /// Replaces the silo's key the way the desktop's `vault_rotate_key` does,
     /// keeping the soak's key: staged beside the old one, every copy
-    /// re-sealed, the key file and a new recovery code committed, then
-    /// locked. The password goes first: the soak cannot type it again.
+    /// re-sealed, the key file and a new recovery code committed and
+    /// published, then locked. The password goes first: the soak cannot
+    /// type it again.
     async fn rotate(&self) {
         let root = self.silo.path.clone();
         if flows::has_password(&root) {
             let at = silentsilo_core::clock::unix_secs();
-            let note = |done| Ledger::Password {
+            let note = |done, dated| Ledger::Password {
                 at,
                 password: None,
                 done,
+                dated,
             };
-            self.ledger(&note(false));
+            self.ledger(&note(false, None));
             let (dek, kek) = {
                 let sessions = self.state.sessions.lock().unwrap();
                 let s = &sessions[&self.silo.id];
@@ -1639,7 +2012,7 @@ impl Dev {
             flows::remove_unlock_password_by(&root, &kek, &dek, &targets, true)
                 .await
                 .expect("the password is removed");
-            self.ledger(&note(true));
+            self.ledger(&note(true, marker_date(&stores, &kek).await));
             // Sent before the key moves on.
             self.pass().await;
         }
@@ -1686,24 +2059,69 @@ impl Dev {
         silentsilo_core::rename_with_retry(&paths.db_enc_staged_path(), &paths.db_enc_path())
             .unwrap();
         std::fs::copy(paths.db_enc_path(), paths.db_enc_backup_path()).unwrap();
+        // The kept key's envelope goes up with the recovery envelope, as
+        // the desktop does: the others rejoin with it before this device
+        // passes again.
+        let keys = silentsilo_vault::load_fido_keys(&root).unwrap();
         for config in self.host.configs() {
-            silentsilo_sync::push_recovery_envelope(&*config.open().unwrap(), &recovery)
+            let store = config.open().unwrap();
+            silentsilo_sync::push_recovery_envelope(&*store, &recovery)
+                .await
+                .unwrap();
+            silentsilo_sync::publish_key_envelopes(&*store, &keys, true)
                 .await
                 .unwrap();
         }
         println!("replaced the silo's key");
     }
 
-    /// What a person does when a pass says the key was replaced elsewhere:
-    /// this device's silo goes, and it is set up again from storage with
-    /// the key.
-    async fn rejoin(&self) {
+    /// Sets the silo up again in place, as the app's rejoin does, keeping
+    /// what this device had not sent. `None` when storage did not answer:
+    /// the old silo is open again and the next pass asks once more, as a
+    /// person tries again.
+    async fn rejoin(&self) -> Option<usize> {
+        let store = self.host.all[0].open().expect("the storage opens");
+        let joined = async {
+            let offer = flows::key_join_begin(&*store).await?;
+            flows::key_join_open(&*store, &offer, KEY_ID, &WRAP).await
+        }
+        .await;
+        let join = match joined {
+            Ok(join) => join,
+            Err(e) => {
+                eprintln!("rejoin waits: {e}");
+                return None;
+            }
+        };
+        let unsent = {
+            let sessions = self.state.sessions.lock().unwrap();
+            flows::unsent_before_rejoin(&sessions[&self.silo.id]).unwrap()
+        };
         self.state.close_session(&self.host, self.silo.id).unwrap();
-        std::fs::remove_dir_all(&self.silo.path).unwrap();
-        let session = join_with_key(&self.host, &self.silo.path).await;
-        self.state
-            .open_session(&self.host, self.silo.id, session)
-            .unwrap();
+        match flows::rejoin_in_place(unsent, &*store, &join, self.silo.path.clone(), "secret").await
+        {
+            Ok((session, kept)) => {
+                self.state
+                    .open_session(&self.host, self.silo.id, session)
+                    .unwrap();
+                Some(kept)
+            }
+            Err(e) => {
+                // A rejoin that stops leaves the old silo as it was.
+                eprintln!("rejoin failed, the old silo opens again: {e}");
+                let (session, _) = flows::open_with_device_key(
+                    self.silo.path.clone(),
+                    KEY_ID,
+                    &WRAP,
+                    self.silo.id,
+                )
+                .expect("the old silo opens after a failed rejoin");
+                self.state
+                    .open_session(&self.host, self.silo.id, session)
+                    .unwrap();
+                None
+            }
+        }
     }
 
     /// Sets a new unlock password, or removes it, as a person does from
@@ -1728,12 +2146,13 @@ impl Dev {
         let at = silentsilo_core::clock::unix_secs();
         let remove = flows::has_password(&root) && rng.below(3) == 0;
         let password = (!remove).then(|| format!("soak-{:016x}{:016x}", rng.next(), rng.next()));
-        let note = |done| Ledger::Password {
+        let note = |done, dated| Ledger::Password {
             at,
             password: password.clone(),
             done,
+            dated,
         };
-        self.ledger(&note(false));
+        self.ledger(&note(false, None));
         let outcome = match &password {
             Some(password) => {
                 let refs: Vec<&dyn silentsilo_store::ObjectStore> =
@@ -1752,7 +2171,7 @@ impl Dev {
                     silentsilo_vault::Authority::Machine,
                 )
                 .await
-                .map(|_| ())
+                .map(|envelope| Some((envelope.created_at, envelope.id)))
             }
             None => {
                 let roles: Vec<bool> = silentsilo_app::destination::targets_with_roles(
@@ -1768,14 +2187,15 @@ impl Dev {
                     .zip(roles.iter().copied().chain(std::iter::repeat(false)))
                     .map(|(s, deletes)| (&**s, deletes))
                     .collect();
-                flows::remove_unlock_password_by(&root, &kek, &dek, &targets, true)
-                    .await
-                    .map(|_| ())
+                match flows::remove_unlock_password_by(&root, &kek, &dek, &targets, true).await {
+                    Ok(()) => Ok(marker_date(&stores, &kek).await),
+                    Err(e) => Err(e),
+                }
             }
         };
         match outcome {
-            Ok(()) => {
-                self.ledger(&note(true));
+            Ok(dated) => {
+                self.ledger(&note(true, dated));
                 println!("password {}", if remove { "removed" } else { "set" });
             }
             Err(e) => println!("password not changed: {e}"),
@@ -2049,5 +2469,115 @@ impl std::io::Read for Bytes {
         }
         self.left -= n;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ledgers(name: &str, ledgers: &[&[&str]]) -> PathBuf {
+        let work = std::env::temp_dir().join(format!("soak-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        for (n, lines) in ledgers.iter().enumerate() {
+            let dir = work.join(format!("dev-{n}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("ledger.jsonl"), lines.join("\n")).unwrap();
+        }
+        work
+    }
+
+    #[test]
+    fn the_password_sealed_last_wins_whatever_started_last() {
+        // faults-sftp, 13 Dec 2026: device 2 started later and sealed first.
+        let work = ledgers(
+            "sealed-last",
+            &[
+                &[
+                    r#"{"kind":"password","at":7448,"password":"a","done":false}"#,
+                    r#"{"kind":"password","at":7448,"password":"a","done":true,"dated":[7475,"x"]}"#,
+                ],
+                &[],
+                &[
+                    r#"{"kind":"password","at":7456,"password":"b","done":false}"#,
+                    r#"{"kind":"password","at":7456,"password":"b","done":true,"dated":[7471,"y"]}"#,
+                ],
+            ],
+        );
+        assert_eq!(expected_password(&work, 3).as_deref(), Some("a"));
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn a_removal_covers_an_envelope_of_its_own_date() {
+        let work = ledgers(
+            "removal",
+            &[
+                &[r#"{"kind":"password","at":1,"password":"a","done":true,"dated":[100,"x"]}"#],
+                &[r#"{"kind":"password","at":2,"password":null,"done":true,"dated":[100,""]}"#],
+            ],
+        );
+        assert_eq!(expected_password(&work, 2).as_deref(), Some(""));
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn a_change_not_seen_to_finish_near_the_winner_leaves_it_unknown() {
+        let lines: &[&str] = &[
+            r#"{"kind":"password","at":100,"password":"a","done":true,"dated":[120,"x"]}"#,
+            r#"{"kind":"password","at":110,"password":"b","done":false}"#,
+        ];
+        let work = ledgers("unfinished", &[lines]);
+        assert_eq!(expected_password(&work, 1), None);
+        std::fs::remove_dir_all(work).unwrap();
+        // Days before it, it can no longer win.
+        let lines: &[&str] = &[
+            r#"{"kind":"password","at":10,"password":"b","done":false}"#,
+            r#"{"kind":"password","at":200000,"password":"a","done":true,"dated":[200020,"x"]}"#,
+        ];
+        let work = ledgers("unfinished-old", &[lines]);
+        assert_eq!(expected_password(&work, 1).as_deref(), Some("a"));
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn a_version_only_the_device_left_out_holds_is_not_missing() {
+        // faults-sftp2, 13 Dec 2026: device 2 sent the record of a replace,
+        // not yet the earlier content, and was left out of the check.
+        let blob = Uuid::new_v4();
+        let work = ledgers("left-out", &[&[], &[], &[r#"{"kind":"added","hash":"h"}"#]]);
+        let seen = Picture {
+            versions: vec![VersionSeen {
+                file: Uuid::new_v4(),
+                blob,
+                hash: "h".into(),
+                replaced_at: 0,
+                replaced_by: Uuid::new_v4(),
+                on_every_copy: false,
+            }],
+            ..Picture::default()
+        };
+        let blob = blob.to_string();
+        assert!(!version_on_left_out(&work, Some(2), &seen, &blob));
+        let blobs = work.join("dev-2").join("silo").join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::write(blobs.join(format!("{blob}.sslo")), b"x").unwrap();
+        assert!(version_on_left_out(&work, Some(2), &seen, &blob));
+        assert!(!version_on_left_out(&work, None, &seen, &blob));
+        assert!(!version_on_left_out(&work, Some(1), &seen, &blob));
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn a_ledger_from_before_dated_orders_by_the_start() {
+        let work = ledgers(
+            "undated",
+            &[&[
+                r#"{"kind":"password","at":1,"password":"a","done":true}"#,
+                r#"{"kind":"password","at":2,"password":"b","done":true}"#,
+            ]],
+        );
+        assert_eq!(expected_password(&work, 1).as_deref(), Some("b"));
+        std::fs::remove_dir_all(work).unwrap();
     }
 }

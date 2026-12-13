@@ -1367,3 +1367,79 @@ async fn a_list_that_reads_empty_once_is_not_a_silo_without_storage() {
     a.pass().await;
     assert!(storage_holds_blob(storage.path(), blob));
 }
+
+/// Hides one of the records in the middle of what `storage` holds, as a
+/// listing that is no snapshot can (SFTP and WebDAV read a directory in
+/// pieces): returns where it went and where it belongs.
+fn hide_a_middle_record(storage: &std::path::Path) -> (PathBuf, PathBuf) {
+    let ops = storage.join("ops");
+    let mut names: Vec<PathBuf> = std::fs::read_dir(&ops)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    names.sort();
+    assert!(names.len() >= 3, "{names:?}");
+    let record = names[names.len() - 2].clone();
+    let aside = storage.join("aside.op");
+    std::fs::rename(&record, &aside).unwrap();
+    (aside, record)
+}
+
+fn holes_warned(device: &Device) -> usize {
+    device
+        .host
+        .warnings
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|w| w.contains("records missing"))
+        .count()
+}
+
+#[tokio::test]
+async fn a_record_one_listing_missed_is_no_gap_to_report() {
+    let storage = tempfile::tempdir().unwrap();
+    let target = folder_target(storage.path().to_path_buf(), TargetRole::Working);
+    let a = Device::new(Uuid::new_v4(), None);
+    *a.host.targets.lock().unwrap() = vec![target.clone()];
+    for name in ["One", "Two", "Three"] {
+        a.make_folder(name);
+    }
+    a.pass().await;
+
+    let (aside, record) = hide_a_middle_record(storage.path());
+    let b = Device::new(a.vault_id(), Some(a.keys()));
+    *b.host.targets.lock().unwrap() = vec![target];
+    let first = b.pass().await;
+    assert!(first.chain_holes.is_empty(), "{first:?}");
+
+    std::fs::rename(&aside, &record).unwrap();
+    let second = b.pass().await;
+    assert!(second.chain_holes.is_empty(), "{second:?}");
+    assert_eq!(holes_warned(&b), 0);
+    let names = b.folder_names();
+    for name in ["One", "Two", "Three"] {
+        assert!(names.contains(&name.to_string()), "{names:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_record_still_missing_on_the_next_pass_is_reported() {
+    let storage = tempfile::tempdir().unwrap();
+    let target = folder_target(storage.path().to_path_buf(), TargetRole::Working);
+    let a = Device::new(Uuid::new_v4(), None);
+    *a.host.targets.lock().unwrap() = vec![target.clone()];
+    for name in ["One", "Two", "Three"] {
+        a.make_folder(name);
+    }
+    a.pass().await;
+
+    hide_a_middle_record(storage.path());
+    let b = Device::new(a.vault_id(), Some(a.keys()));
+    *b.host.targets.lock().unwrap() = vec![target];
+    b.pass().await;
+    // Nothing new from that device: its chain is looked at again anyway.
+    let second = b.pass().await;
+    assert_eq!(second.chain_holes.len(), 1, "{second:?}");
+    assert_eq!(holes_warned(&b), 1);
+}

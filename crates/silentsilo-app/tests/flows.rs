@@ -623,6 +623,36 @@ async fn a_rejoin_after_a_key_replacement_keeps_the_work_done_offline() {
     assert!(!root.with_extension("rejoining").exists());
 }
 
+/// Storage that now holds another silo reads to a pass like a key replaced
+/// elsewhere. Rejoining there would swap this silo for that one under the
+/// same folder, so the rejoin refuses and leaves this one as it was.
+#[tokio::test]
+async fn a_rejoin_refuses_storage_that_holds_another_silo() {
+    let (origin, other) = (origin().await, origin().await);
+    let b_dir = tempfile::tempdir().unwrap();
+    let root = b_dir.path().join("silo");
+    let b = join(&origin, root.clone()).await;
+    {
+        let vfs = Vfs::new(&b);
+        vfs.create_folder(vfs.root_folder_id().unwrap(), "Offline on B")
+            .unwrap();
+    }
+    let dek = b.dek.clone();
+    let unsent = silentsilo_app::flows::unsent_before_rejoin(&b).unwrap();
+    drop(b);
+    let elsewhere = FolderStore::new(other.storage.clone());
+    let joined = recovery_join_begin(&elsewhere, &other.code).await.unwrap();
+    let refused =
+        silentsilo_app::flows::rejoin_in_place(unsent, &elsewhere, &joined, root.clone(), "s")
+            .await;
+    assert!(refused.is_err(), "rejoined another silo");
+
+    let reopened =
+        VaultSession::open_with_dek(root.clone(), dek).expect("the old silo opens again");
+    assert_eq!(reopened.vault_id, origin.vault_id);
+    assert!(folder_names(&reopened).contains(&"Offline on B".to_string()));
+}
+
 /// A rejoin that cannot make the new silo puts the old one back as it was.
 #[tokio::test]
 async fn a_rejoin_that_fails_leaves_the_old_silo_as_it_was() {
