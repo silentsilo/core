@@ -39,6 +39,11 @@ fn key(wrap_key: [u8; 32], id: &str) -> DeviceKey {
     }
 }
 
+/// Windows Credential Manager can lose an overwrite made while other
+/// threads write credentials (see `password.rs`): a saved secret read back
+/// as never written. The tests that read the keyring back take this alone.
+static KEYRING: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// Device A: a silo with a folder, a recovery code and one key, synced.
 struct Origin {
     _dirs: Vec<tempfile::TempDir>,
@@ -121,6 +126,7 @@ fn folder_names(session: &VaultSession) -> Vec<String> {
 
 #[tokio::test]
 async fn a_wrong_code_leaves_nothing_behind() {
+    let _shared = KEYRING.read().await;
     let origin = origin().await;
     let store = FolderStore::new(origin.storage.clone());
     let err = recovery_join_begin(&store, "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH")
@@ -142,6 +148,7 @@ async fn a_wrong_code_leaves_nothing_behind() {
 
 #[tokio::test]
 async fn a_code_from_a_newer_version_says_update_rather_than_wrong_code() {
+    let _shared = KEYRING.read().await;
     let origin = origin().await;
     let path = origin.storage.join("recovery.env");
     let mut envelope: serde_json::Value =
@@ -158,6 +165,7 @@ async fn a_code_from_a_newer_version_says_update_rather_than_wrong_code() {
 
 #[tokio::test]
 async fn joining_with_the_code_brings_the_tree_and_the_keys_and_closes_the_secret_door() {
+    let _shared = KEYRING.read().await;
     let origin = origin().await;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("joined");
@@ -178,6 +186,7 @@ async fn joining_with_the_code_brings_the_tree_and_the_keys_and_closes_the_secre
 
 #[tokio::test]
 async fn the_code_opens_the_joined_silo_and_a_wrong_one_does_not() {
+    let _shared = KEYRING.read().await;
     let origin = origin().await;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("joined");
@@ -210,6 +219,7 @@ async fn the_code_opens_the_joined_silo_and_a_wrong_one_does_not() {
 
 #[tokio::test]
 async fn a_phone_key_enrolled_after_joining_opens_the_silo_on_its_own() {
+    let _shared = KEYRING.read().await;
     let origin = origin().await;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("joined");
@@ -236,6 +246,7 @@ async fn a_phone_key_enrolled_after_joining_opens_the_silo_on_its_own() {
 /// The record stays, so the silo still reads as set up here.
 #[test]
 fn the_first_key_retires_the_device_secret() {
+    let _alone = KEYRING.blocking_write();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("silo");
     let vault_id = Uuid::new_v4();
@@ -265,6 +276,7 @@ fn the_first_key_retires_the_device_secret() {
 /// device secret; the first unlock with a key retires it.
 #[test]
 fn unlocking_with_a_key_retires_a_secret_an_earlier_release_kept() {
+    let _alone = KEYRING.blocking_write();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("silo");
     let vault_id = Uuid::new_v4();
@@ -288,6 +300,7 @@ fn unlocking_with_a_key_retires_a_secret_an_earlier_release_kept() {
 
 #[tokio::test]
 async fn a_published_key_joins_the_silo_and_a_wrong_wrap_key_leaves_nothing() {
+    let _alone = KEYRING.write().await;
     let origin = origin().await;
     let store = FolderStore::new(origin.storage.clone());
     let offer = key_join_begin(&store).await.unwrap();
@@ -340,6 +353,7 @@ async fn a_published_key_joins_the_silo_and_a_wrong_wrap_key_leaves_nothing() {
 /// the key derivation; kept, the next code made here would be dated there.
 #[tokio::test]
 async fn a_recovery_envelope_dated_at_the_end_of_time_is_not_kept_at_join() {
+    let _shared = KEYRING.read().await;
     let origin = origin().await;
     let store = FolderStore::new(origin.storage.clone());
     let mut moved = silentsilo_sync::fetch_recovery_envelope(&store)
@@ -368,6 +382,7 @@ async fn a_recovery_envelope_dated_at_the_end_of_time_is_not_kept_at_join() {
 
 #[tokio::test]
 async fn a_removed_key_whose_envelope_came_back_does_not_join() {
+    let _shared = KEYRING.read().await;
     let origin = origin().await;
     let store = FolderStore::new(origin.storage.clone());
     let offer = key_join_begin(&store).await.unwrap();
@@ -427,6 +442,7 @@ async fn plant_policy(store: &FolderStore, id: &str, policy: &str) {
 
 #[tokio::test]
 async fn a_planted_organisation_policy_does_not_survive_a_recovery_join() {
+    let _shared = KEYRING.read().await;
     let origin = origin().await;
     let store = FolderStore::new(origin.storage.clone());
     plant_policy(&store, "aa11", silentsilo_vault::POLICY_ORG).await;
@@ -454,6 +470,7 @@ async fn a_planted_organisation_policy_does_not_survive_a_recovery_join() {
 
 #[tokio::test]
 async fn a_key_join_keeps_the_policy_only_of_the_key_that_proved_it() {
+    let _shared = KEYRING.read().await;
     let origin = origin().await;
     let store = FolderStore::new(origin.storage.clone());
     plant_policy(&store, "aa11", silentsilo_vault::POLICY_ORG).await;
@@ -480,6 +497,7 @@ async fn a_key_join_keeps_the_policy_only_of_the_key_that_proved_it() {
 /// back by someone who still holds the old key.
 #[tokio::test]
 async fn a_join_onto_a_key_a_rotation_retired_says_so() {
+    let _shared = KEYRING.read().await;
     let origin = origin().await;
     let store = FolderStore::new(origin.storage.clone());
     let by_code = recovery_join_begin(&store, &origin.code).await.unwrap();
@@ -509,6 +527,7 @@ async fn a_join_onto_a_key_a_rotation_retired_says_so() {
 
 #[tokio::test]
 async fn a_code_turned_off_does_not_join_from_a_copy_that_kept_its_envelope() {
+    let _shared = KEYRING.read().await;
     // A never-delete copy keeps the envelope after the code is turned off.
     let origin = origin().await;
     let store = FolderStore::new(origin.storage.clone());
@@ -542,6 +561,7 @@ async fn a_code_turned_off_does_not_join_from_a_copy_that_kept_its_envelope() {
 /// set up again where it is, B keeps it, content included.
 #[tokio::test]
 async fn a_rejoin_after_a_key_replacement_keeps_the_work_done_offline() {
+    let _shared = KEYRING.read().await;
     let origin = origin().await;
     let store = FolderStore::new(origin.storage.clone());
     let b_dir = tempfile::tempdir().unwrap();
@@ -628,6 +648,7 @@ async fn a_rejoin_after_a_key_replacement_keeps_the_work_done_offline() {
 /// same folder, so the rejoin refuses and leaves this one as it was.
 #[tokio::test]
 async fn a_rejoin_refuses_storage_that_holds_another_silo() {
+    let _shared = KEYRING.read().await;
     let (origin, other) = (origin().await, origin().await);
     let b_dir = tempfile::tempdir().unwrap();
     let root = b_dir.path().join("silo");
@@ -656,6 +677,7 @@ async fn a_rejoin_refuses_storage_that_holds_another_silo() {
 /// A rejoin that cannot make the new silo puts the old one back as it was.
 #[tokio::test]
 async fn a_rejoin_that_fails_leaves_the_old_silo_as_it_was() {
+    let _shared = KEYRING.read().await;
     let origin = origin().await;
     let store = FolderStore::new(origin.storage.clone());
     let b_dir = tempfile::tempdir().unwrap();
