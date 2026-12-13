@@ -778,35 +778,7 @@ pub fn restore(conn: &Connection, snapshot: &Snapshot) -> CoreResult<()> {
         .map_err(db)?;
     }
 
-    // A snapshot says what was in the trash, not which records put it
-    // there. Each row trashed on its own stands in as one trash record,
-    // before anything the log still holds, so later records fold onto the
-    // same state a device that kept the whole log reaches. A row trashed
-    // only by a folder above it gets none: the folder's carries it, and a
-    // rescue that takes it from under that folder takes it out of the trash.
-    match &snapshot.own_trash {
-        Some(rows) => {
-            for row in rows {
-                conn.execute(
-                    "INSERT OR IGNORE INTO trash_events(op_id, target, is_folder, trash, lamport, device_id, at)
-                     VALUES ('snapshot:' || ?1, ?1, ?2, 1, 0, '', ?3)",
-                    params![row.id.to_string(), row.is_folder as i64, row.at],
-                )
-                .map_err(db)?;
-            }
-        }
-        // From core 1.14.1 or earlier: every trashed row, as then.
-        None => {
-            conn.execute(
-                "INSERT OR IGNORE INTO trash_events(op_id, target, is_folder, trash, lamport, device_id, at)
-                 SELECT 'snapshot:' || id, id, 1, 1, 0, '', deleted_at FROM folders WHERE deleted_at IS NOT NULL
-                 UNION ALL
-                 SELECT 'snapshot:' || id, id, 0, 1, 0, '', deleted_at FROM files WHERE deleted_at IS NOT NULL",
-                [],
-            )
-            .map_err(db)?;
-        }
-    }
+    seed_trash(conn, snapshot)?;
 
     for row in &snapshot.device_labels {
         conn.execute(
@@ -825,6 +797,121 @@ pub fn restore(conn: &Connection, snapshot: &Snapshot) -> CoreResult<()> {
     }
 
     restore_purge_memory(conn, &snapshot.purged)
+}
+
+/// A snapshot says what was in the trash, not which records put it there.
+/// Each row that needs one gets a record standing in for them, before
+/// anything the log still holds, so later records fold onto the state a
+/// device that kept the whole log reaches:
+///
+/// - a row in the trash on its own: one trash record (`own_trash`, or every
+///   trashed row in a snapshot from before core 1.15.0);
+/// - a row out of the trash under a folder that is in it: one restore
+///   record. It was restored on its own after the folder went, and without
+///   this the folder's record took it back at the next settle (the WebDAV
+///   soak, 13 Dec 2026).
+///
+/// A row trashed only by a folder above it gets none. The records go in
+/// order of depth, so each comes after what the folders above it did.
+fn seed_trash(conn: &Connection, snapshot: &Snapshot) -> CoreResult<()> {
+    use std::collections::HashMap;
+    let own: HashMap<(Uuid, bool), i64> = match &snapshot.own_trash {
+        Some(rows) => rows.iter().map(|r| ((r.id, r.is_folder), r.at)).collect(),
+        None => snapshot
+            .folders
+            .iter()
+            .filter_map(|f| Some(((f.id, true), f.deleted_at?)))
+            .chain(
+                snapshot
+                    .files
+                    .iter()
+                    .filter_map(|f| Some(((f.id, false), f.deleted_at?))),
+            )
+            .collect(),
+    };
+    let parents: HashMap<Uuid, Option<Uuid>> = snapshot
+        .folders
+        .iter()
+        .map(|f| (f.id, f.parent_id))
+        .collect();
+    let depth = |mut id: Uuid| {
+        let mut depth = 0;
+        while let Some(Some(parent)) = parents.get(&id) {
+            depth += 1;
+            id = *parent;
+            // A cycle cannot come from a sound snapshot; stop rather than spin.
+            if depth > parents.len() {
+                break;
+            }
+        }
+        depth
+    };
+    let mut folders: Vec<_> = snapshot.folders.iter().map(|f| (depth(f.id), f)).collect();
+    folders.sort_by_key(|(depth, f)| (*depth, f.id));
+    let mut trashed: HashMap<Uuid, bool> = HashMap::new();
+    let mut seeds: Vec<(usize, Uuid, bool, bool, i64)> = Vec::new();
+    let mut seed =
+        |depth: usize, id: Uuid, is_folder: bool, deleted: bool, updated: i64, above: bool| {
+            let mut state = above;
+            if let Some(at) = own.get(&(id, is_folder)) {
+                seeds.push((depth, id, is_folder, true, *at));
+                state = true;
+            }
+            if !deleted && state {
+                seeds.push((depth, id, is_folder, false, updated));
+                state = false;
+            }
+            state
+        };
+    for (depth, f) in &folders {
+        let above = f
+            .parent_id
+            .and_then(|p| trashed.get(&p).copied())
+            .unwrap_or(false);
+        let state = seed(
+            *depth,
+            f.id,
+            true,
+            f.deleted_at.is_some(),
+            f.updated_at,
+            above,
+        );
+        trashed.insert(f.id, state);
+    }
+    for f in &snapshot.files {
+        let above = trashed.get(&f.folder_id).copied().unwrap_or(false);
+        let depth = depth(f.folder_id) + 1;
+        seed(
+            depth,
+            f.id,
+            false,
+            f.deleted_at.is_some(),
+            f.updated_at,
+            above,
+        );
+    }
+    for (depth, id, is_folder, trash, at) in seeds {
+        let kind = if trash {
+            "snapshot:"
+        } else {
+            "snapshot-restore:"
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO trash_events(op_id, target, is_folder, trash, lamport, device_id, at)
+             VALUES (?1 || ?2, ?2, ?3, ?4, 0, ?5, ?6)",
+            params![
+                kind,
+                id.to_string(),
+                is_folder as i64,
+                trash as i64,
+                // Lamport 0 puts these before every record; this orders them.
+                format!("{depth:05}"),
+                at
+            ],
+        )
+        .map_err(db)?;
+    }
+    Ok(())
 }
 
 fn uuid_at(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Uuid> {

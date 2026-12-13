@@ -1245,7 +1245,12 @@ Read this before "fixing" any of it.
   trashed on their own (`own_trash`, FORMATS.md): before core 1.15.0 a
   device rebuilt from one counted every trashed row as its own, kept a
   rescued folder in the trash that every other device showed, and emptying
-  its trash then took the folder from all of them. A rebuild writes
+  its trash then took the folder from all of them. A row out of the trash
+  under a folder that is in it was restored on its own after the folder
+  went; restoring a snapshot gives it a restore record after the folder's
+  trash record, in order of depth (`snapshot::seed_trash`). Before, the
+  folder's record took it back to the trash at the next settle on a device
+  rebuilt from the snapshot, and on no other. A rebuild writes
   again, on top, only what this device wrote and no copy took
   (`vfs::undelivered_own_ops`, `sync::apply_rebuild`). Not `pushed = 0`: that
   flag waits for every copy still taking records, so beside an unplugged

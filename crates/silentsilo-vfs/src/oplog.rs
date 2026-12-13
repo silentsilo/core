@@ -6917,6 +6917,107 @@ pub(crate) mod tests {
         tree(&full)
     }
 
+    /// [`through_a_snapshot`], then the trash state of `folder` and all under
+    /// it worked out again on both devices, as a later record in that folder
+    /// or a rebuild does: the trees must still match.
+    fn settled_through_a_snapshot(
+        vault: Uuid,
+        records: &[OpRecord],
+        horizon: u64,
+        folder: Uuid,
+    ) -> Vec<String> {
+        let full = bare_device(vault);
+        replay(&full, records.to_vec()).unwrap();
+        let taken = crate::snapshot::capture_at(&full, vault, horizon).unwrap();
+        let stored: crate::Snapshot =
+            serde_json::from_slice(&serde_json::to_vec(&taken).unwrap()).unwrap();
+        let rebuilt = bare_device(vault);
+        crate::snapshot::restore(&rebuilt, &stored).unwrap();
+        replay(
+            &rebuilt,
+            records
+                .iter()
+                .filter(|r| r.lamport > horizon)
+                .cloned()
+                .collect(),
+        )
+        .unwrap();
+        for conn in [&full, &rebuilt] {
+            settle_folder_trash(conn, folder).unwrap();
+        }
+        assert_eq!(
+            tree(&rebuilt),
+            tree(&full),
+            "settled after a snapshot at {horizon}"
+        );
+        tree(&full)
+    }
+
+    #[test]
+    fn a_file_restored_out_of_a_trashed_folder_stays_out_through_a_snapshot() {
+        // The WebDAV soak's case: the folder in the trash, the file in it
+        // restored on its own, a snapshot after both. A device rebuilt from
+        // it put the file back in the trash at the folder's next settle.
+        let vault = Uuid::new_v4();
+        let root = crate::schema::root_folder_id_for(vault);
+        let (a, docs, file, blob) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let records = vec![
+            by(a, 1, new_folder(docs, root, "docs")),
+            by(a, 2, added(file, docs, "a.txt", blob)),
+            by(a, 3, VaultOp::TrashFolder { id: docs }),
+            by(a, 4, VaultOp::RestoreFile { id: file }),
+            by(a, 5, new_folder(Uuid::new_v4(), root, "After")),
+        ];
+        let tree = settled_through_a_snapshot(vault, &records, 4, docs);
+        assert!(
+            tree.iter()
+                .any(|row| row.contains(&file.to_string()) && row.ends_with("deleted=false")),
+            "{tree:#?}"
+        );
+    }
+
+    #[test]
+    fn a_file_trashed_under_a_folder_restored_from_a_trashed_one_stays_in_through_a_snapshot() {
+        // Restores and trashes nest: the outer folder trashed, the inner one
+        // restored on its own, then the file in it trashed. Each holds only
+        // after what the folders above it did.
+        let vault = Uuid::new_v4();
+        let root = crate::schema::root_folder_id_for(vault);
+        let (a, outer, inner) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (file, kept, blob, blob2) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let records = vec![
+            by(a, 1, new_folder(outer, root, "Outer")),
+            by(a, 2, new_folder(inner, outer, "Inner")),
+            by(a, 3, added(file, inner, "gone.txt", blob)),
+            by(a, 4, added(kept, inner, "kept.txt", blob2)),
+            by(a, 5, VaultOp::TrashFolder { id: outer }),
+            by(a, 6, VaultOp::RestoreFolder { id: inner }),
+            by(a, 7, VaultOp::TrashFile { id: file }),
+            by(a, 8, new_folder(Uuid::new_v4(), root, "After")),
+        ];
+        let tree = settled_through_a_snapshot(vault, &records, 7, outer);
+        let state = |id: Uuid| {
+            tree.iter()
+                .find(|row| row.contains(&id.to_string()))
+                .unwrap()
+                .ends_with("deleted=true")
+        };
+        assert!(
+            state(outer) && !state(inner) && state(file) && !state(kept),
+            "{tree:#?}"
+        );
+    }
+
     #[test]
     fn a_rescue_after_a_snapshot_takes_out_of_the_trash_what_the_purged_folder_put_in() {
         // The soak's case: the snapshot fell between the folder made in the

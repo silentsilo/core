@@ -1083,7 +1083,10 @@ the trash on a device that rebuilt from a snapshot, and came out of it on
 every device that kept the log. It is written whenever a row is in the
 trash and left out otherwise, so a snapshot with nothing in the trash is
 byte for byte what 1.14.1 wrote; `SNAPSHOT_VERSION` stays 1. A snapshot
-without it restores as before. 1.0.0, 1.6.1, 1.10.0 and 1.13.0 read the
+without it restores as before. Since core 1.15.1 a restore also gives a row
+that is out of the trash under a trashed folder a restore record after the
+folder's: it was restored on its own. Read from what the snapshot already
+holds, so no field was added. 1.0.0, 1.6.1, 1.10.0 and 1.13.0 read the
 snapshot and ignore the field, which
 `silentsilo-fixture/tests/snapshot_own_trash.rs` checks with their own code;
 they restore what they restored before.

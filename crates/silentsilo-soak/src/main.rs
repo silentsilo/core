@@ -2375,6 +2375,50 @@ impl Dev {
                 for f in base.files.iter().filter(|f| f.name == name) {
                     println!("in base: {f:?}");
                 }
+                for (id, ..) in &ids {
+                    for row in base.own_trash.iter().flatten() {
+                        if row.id.to_string() == *id {
+                            println!("base own_trash: {row:?}");
+                        }
+                    }
+                }
+            }
+            for (id, ..) in &ids {
+                let events: Vec<String> = conn
+                    .prepare(
+                        "SELECT op_id || ' trash=' || trash || ' L' || lamport || ' ' || device_id || ' at ' || IFNULL(at, '-') FROM trash_events WHERE target = ?1",
+                    )
+                    .unwrap()
+                    .query_map([id], |r| r.get(0))
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .collect();
+                println!("trash_events {id}: {events:#?}");
+            }
+            // The folders above each file, with their own trash records.
+            for (_, folder, ..) in &ids {
+                let mut at = Some(folder.clone());
+                while let Some(f) = at {
+                    let (path, deleted, parent): (String, Option<i64>, Option<String>) = conn
+                        .query_row(
+                            "SELECT path, deleted_at, parent_id FROM folders WHERE id = ?1",
+                            [&f],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .unwrap();
+                    let events: Vec<String> = conn
+                        .prepare(
+                            "SELECT op_id || ' trash=' || trash || ' L' || lamport || ' ' || device_id || ' at ' || IFNULL(at, '-') FROM trash_events WHERE target = ?1",
+                        )
+                        .unwrap()
+                        .query_map([&f], |r| r.get(0))
+                        .unwrap()
+                        .filter_map(Result::ok)
+                        .collect();
+                    let own = read_base_own(conn, &f);
+                    println!("folder {f} {path} deleted={deleted:?} own_trash={own:?} events={events:#?}");
+                    at = parent;
+                }
             }
             let me = silentsilo_vfs::device_id(conn).unwrap();
             println!("this device: {me}");
@@ -2470,6 +2514,17 @@ impl std::io::Read for Bytes {
         self.left -= n;
         Ok(n)
     }
+}
+
+/// The base's `own_trash` entry for `id`, for `inspect`.
+fn read_base_own(conn: &rusqlite::Connection, id: &str) -> Option<i64> {
+    silentsilo_vfs::snapshot::read_base(conn)
+        .ok()
+        .flatten()?
+        .own_trash?
+        .into_iter()
+        .find(|r| r.id.to_string() == id)
+        .map(|r| r.at)
 }
 
 #[cfg(test)]

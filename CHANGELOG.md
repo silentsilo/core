@@ -20,6 +20,12 @@ No format changes.
   failed just as the pass checked the key and answered again for the pull.
   Nothing was sent under the old key. A copy whose key state cannot be read
   now sits out the pass and is tried again like one that did not answer.
+- A file or folder restored on its own out of a folder in the trash went
+  back to the trash on a device rebuilt from a snapshot taken after the
+  restore, the next time anything settled that folder, and stayed out on
+  every other device. Restoring a snapshot now gives such a row a restore
+  record after its folder's trash record. No format change: the snapshot
+  already said the row was out of the trash.
 
 ### Added
 
