@@ -9,6 +9,24 @@ This repository has its own version line, separate from the desktop
 application's. A client pins a tag from here; the tag it pins is what its
 release notes should say.
 
+## [1.15.1] - a key check that fails sits out the pass
+
+No format changes.
+
+### Fixed
+
+- After a key rotation, a device still on the old key could read the new
+  records as unreadable instead of being sent to rejoin, when the storage
+  failed just as the pass checked the key and answered again for the pull.
+  Nothing was sent under the old key. A copy whose key state cannot be read
+  now sits out the pass and is tried again like one that did not answer.
+
+### Added
+
+- `silentsilo-fido`'s `soft-key` feature, debug builds only: a software
+  security key over CTAP2 for the phone's end-to-end tests, which run on an
+  emulator with no NFC and no USB port.
+
 ## [1.15.0] - durability and in-place rejoin
 
 A snapshot gains an optional field, `own_trash`, left out when nothing is
