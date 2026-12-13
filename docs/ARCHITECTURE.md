@@ -346,7 +346,10 @@ catches a careless rollback, not every one.
 With several copies, every copy that answers is asked and the gravest answer
 decides (rotated, then replaced, then current): a copy that missed a rotation
 still says current, and letting the first answer decide pushed its stale
-envelope over the rotated one. Never-delete copies vote only on a silo that
+envelope over the rotated one. A copy whose answer cannot be read is left
+out of the pass, not only of the vote: a fault that passed before the pull
+let a device on a retired key read records it cannot open, as unreadable
+rather than as a reason to rejoin. Never-delete copies vote only on a silo that
 has no working copy: a rotation leaves them on the old key, so a device on
 the new key reads them as rotated, and letting them decide sent it to rejoin
 in a loop, or whenever the working copy was unplugged. Such a copy, one that

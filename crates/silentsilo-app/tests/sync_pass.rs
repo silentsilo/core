@@ -418,6 +418,32 @@ async fn a_rotation_newer_than_this_device_still_sends_it_to_rejoin() {
 }
 
 #[tokio::test]
+async fn a_copy_whose_key_state_cannot_be_read_is_left_out_of_the_pass() {
+    // The soak found it: under storage faults the key check failed, the
+    // records under the rotated key were read anyway and reported unreadable.
+    let main = tempfile::tempdir().unwrap();
+    let device = Device::new(Uuid::new_v4(), None);
+    *device.host.targets.lock().unwrap() = vec![folder_target(
+        main.path().to_path_buf(),
+        TargetRole::Working,
+    )];
+    device.make_folder("Documents");
+    let first = device.pass().await;
+    assert!(first.targets[0].failed.is_none(), "{first:?}");
+
+    left_under_another_key(main.path(), 9_999_999).await;
+    // The envelope cannot be read (too large to be one); the records
+    // beside it can.
+    let envelope = main.path().join(silentsilo_sync::CONTENT_KEK_KEY);
+    std::fs::write(&envelope, vec![0u8; 4 << 20]).unwrap();
+    let second = device.pass().await;
+
+    assert!(second.unreadable.is_empty(), "{second:?}");
+    assert_eq!(second.ops_fetched, 0, "{second:?}");
+    assert!(second.targets[0].failed.is_some(), "{second:?}");
+}
+
+#[tokio::test]
 async fn one_target_failing_does_not_mark_the_other_as_behind() {
     let good = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();

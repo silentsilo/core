@@ -39,6 +39,8 @@ if ($Stop) {
     return
 }
 
+# Another SFTP port when Windows has reserved 2222: set it before running.
+if (-not $env:SILENTSILO_TEST_SFTP_PORT) { $env:SILENTSILO_TEST_SFTP_PORT = '2222' }
 docker compose -f $compose up -d
 # A port Windows reserved (Hyper-V moves its ranges after a reboot) leaves the
 # container created but not running; `netsh interface ipv4 show
@@ -94,7 +96,6 @@ $env:SILENTSILO_TEST_S3_SECRET = 'silentsilo123'
 $env:SILENTSILO_TEST_S3_BUCKET = 'vault-test'
 $env:SILENTSILO_TEST_WEBDAV_URL = 'http://127.0.0.1:8088'
 $env:SILENTSILO_TEST_SFTP_HOST = '127.0.0.1'
-$env:SILENTSILO_TEST_SFTP_PORT = '2222'
 # Running this script means asking for those suites, so a suite that decides
 # to skip itself anyway (a typo above, a container that died mid-run) has to
 # fail instead of printing a line nobody reads.

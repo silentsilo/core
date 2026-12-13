@@ -1175,10 +1175,17 @@ async fn pass(
     // Copies whose content key opens under this device's: the only ones a
     // role or a mark may be written to this pass.
     let mut current_key = std::collections::HashSet::new();
+    // Copies whose key state could not be read: left out of this pass. A
+    // fault that passes in between let the pull read records sealed under
+    // a key this device no longer holds.
+    let mut unread_key: std::collections::HashMap<Uuid, String> = std::collections::HashMap::new();
     for target in &targets {
-        // Unreachable: it has no say, and the push below fails on it.
-        let Ok(state) = sync::kek_envelope_state(&*target.store, &dek).await else {
-            continue;
+        let state = match sync::kek_envelope_state(&*target.store, &dek).await {
+            Ok(state) => state,
+            Err(e) => {
+                unread_key.insert(target.id, e.to_string());
+                continue;
+            }
         };
         evaluated.insert(target.id);
         if matches!(state, sync::KekState::Current | sync::KekState::Absent) {
@@ -1293,7 +1300,23 @@ async fn pass(
     // rather than failed and waited on: waiting held the inbox, the sweep
     // and compaction for as long as it stayed configured.
     let mut retired_statuses = Vec::new();
+    let mut unread_statuses = Vec::new();
     targets.retain(|t| {
+        if let Some(why) = unread_key.get(&t.id) {
+            unread_statuses.push(TargetStatus {
+                id: t.id.to_string(),
+                label: t.label.clone(),
+                ops_pushed: 0,
+                blobs_uploaded: 0,
+                failed: Some(why.clone()),
+                last_success: t.last_success,
+                retry_in: 0,
+                waiting: false,
+                ops_behind: t.owed.len(),
+                retired: false,
+            });
+            return false;
+        }
         let Some(&why) = retired.get(&t.id) else {
             return true;
         };
@@ -1463,6 +1486,8 @@ async fn pass(
     // is already there, and a wrapper answering for all of them would skip
     // the target that is missing it.
     let mut statuses = resting;
+    // Failed like a copy that did not answer, so it waits as one does.
+    statuses.append(&mut unread_statuses);
     let mut ops_pushed = 0;
     let mut blobs_uploaded = 0;
     let mut blobs_failed = 0;
