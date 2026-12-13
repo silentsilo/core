@@ -57,6 +57,14 @@ pub struct BucketProtection {
     pub object_lock: bool,
 }
 
+/// Whether the SDK's own client is replaced by one with the platform's
+/// verifier. Android and iOS have no root files for the SDK to read: on iOS
+/// it found none, so every HTTPS endpoint failed its certificate check (and
+/// a debug build panicked).
+fn platform_verifier_on(os: &str) -> bool {
+    matches!(os, "android" | "ios")
+}
+
 pub struct S3Client {
     client: Client,
     config: S3Config,
@@ -70,8 +78,7 @@ impl S3Client {
     /// static credentials rather than the default chain, whose IMDS probe
     /// stalls for seconds on a desktop machine.
     pub fn new(config: S3Config) -> Result<Self, S3Error> {
-        // Android has no root files for the SDK to read; its own verifier instead.
-        Self::build(config, cfg!(target_os = "android"))
+        Self::build(config, platform_verifier_on(std::env::consts::OS))
     }
 
     /// [`Self::new`] with the platform verifier on any OS, for tests.
@@ -817,6 +824,15 @@ fn encode_copy_source(key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phones_verify_with_the_platform() {
+        assert!(super::platform_verifier_on("android"));
+        assert!(super::platform_verifier_on("ios"));
+        for os in ["windows", "macos", "linux"] {
+            assert!(!super::platform_verifier_on(os), "{os}");
+        }
+    }
+
     use super::*;
 
     /// A server that ignores the range and sends 256 MiB. The prefix asked

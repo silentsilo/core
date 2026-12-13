@@ -1,4 +1,4 @@
-//! The S3 SDK's HTTP client with the platform verifier, for Android. The
+//! The S3 SDK's HTTP client with the platform verifier, for Android and iOS. The
 //! SDK's own client reads native roots from files, which a phone does not
 //! have, and takes no custom verifier.
 
