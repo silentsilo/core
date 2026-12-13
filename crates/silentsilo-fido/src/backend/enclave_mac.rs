@@ -203,7 +203,7 @@ fn generate(tag: &[u8; TAG_LEN]) -> Result<SecKey, FidoError> {
     // enforces.
     let access = SecAccessControl::create_with_protection(
         Some(ProtectionMode::AccessibleWhenPasscodeSetThisDeviceOnly),
-        kSecAccessControlBiometryCurrentSet | kSecAccessControlPrivateKeyUsage,
+        ACCESS_FLAGS,
     )
     .map_err(|e| FidoError::EnrollmentFailed(format!("Touch ID access control: {e}")))?;
 
@@ -240,9 +240,12 @@ fn generate(tag: &[u8; TAG_LEN]) -> Result<SecKey, FidoError> {
     // or Touch ID at all. Checked on the key itself rather than trusted to
     // the call that made it.
     // SAFETY: as above.
-    let guarded = key
-        .attributes()
-        .contains_key(&unsafe { kSecAttrAccessControl }.to_void());
+    // A keychain key outside the enclave does not report its access control
+    // here, so the simulator's key is taken on trust: never shipped.
+    let guarded = IN_SIMULATOR
+        || key
+            .attributes()
+            .contains_key(&unsafe { kSecAttrAccessControl }.to_void());
     if !guarded {
         let _ = key.delete();
         return Err(FidoError::EnrollmentFailed(
@@ -251,6 +254,19 @@ fn generate(tag: &[u8; TAG_LEN]) -> Result<SecKey, FidoError> {
     }
     Ok(key)
 }
+
+/// The iOS simulator has no Secure Enclave. There the key is an ordinary
+/// keychain key under the same Face ID requirement, so the app's flows run
+/// on it in end-to-end tests; a simulator build cannot be shipped.
+const IN_SIMULATOR: bool = cfg!(all(target_os = "ios", target_abi = "sim"));
+
+/// Face ID or Touch ID for every use; `PrivateKeyUsage` exists only for a
+/// key in the enclave.
+const ACCESS_FLAGS: usize = if IN_SIMULATOR {
+    kSecAccessControlBiometryCurrentSet
+} else {
+    kSecAccessControlBiometryCurrentSet | kSecAccessControlPrivateKeyUsage
+};
 
 /// What `SecKeyCreateRandomKey` gets for an enclave key. Built here, not
 /// through security-framework's `GenerateKeyOptions`: version 3.7 adds the
@@ -274,7 +290,6 @@ fn key_attributes(label: &str, access: &SecAccessControl) -> CFDictionary<CFStri
         ])
     };
     // SAFETY: as above.
-    #[allow(unused_mut)]
     let mut pairs: Vec<(CFString, CFType)> = unsafe {
         vec![
             (
@@ -286,10 +301,6 @@ fn key_attributes(label: &str, access: &SecAccessControl) -> CFDictionary<CFStri
                 CFNumber::from(256).into_CFType(),
             ),
             (
-                CFString::wrap_under_get_rule(kSecAttrTokenID),
-                CFString::wrap_under_get_rule(kSecAttrTokenIDSecureEnclave).into_CFType(),
-            ),
-            (
                 CFString::wrap_under_get_rule(kSecAttrLabel),
                 label.as_CFType(),
             ),
@@ -299,6 +310,17 @@ fn key_attributes(label: &str, access: &SecAccessControl) -> CFDictionary<CFStri
             ),
         ]
     };
+    if !IN_SIMULATOR {
+        pairs.push(
+            // SAFETY: as above.
+            unsafe {
+                (
+                    CFString::wrap_under_get_rule(kSecAttrTokenID),
+                    CFString::wrap_under_get_rule(kSecAttrTokenIDSecureEnclave).into_CFType(),
+                )
+            },
+        );
+    }
     // A Mac also has the file keychain, which cannot hold an enclave key.
     #[cfg(target_os = "macos")]
     pairs.push((
@@ -482,7 +504,7 @@ mod tests {
     fn access_control_rides_with_the_private_key() {
         let access = SecAccessControl::create_with_protection(
             Some(ProtectionMode::AccessibleWhenPasscodeSetThisDeviceOnly),
-            kSecAccessControlBiometryCurrentSet | kSecAccessControlPrivateKeyUsage,
+            ACCESS_FLAGS,
         )
         .unwrap();
         let attributes = key_attributes("test", &access);
@@ -495,9 +517,10 @@ mod tests {
                 CFString::wrap_under_get_rule(kSecAttrTokenID),
             )
         };
-        assert!(
+        assert_eq!(
             attributes.find(&token_key).is_some(),
-            "not made in the enclave"
+            !IN_SIMULATOR,
+            "made in the enclave everywhere but the simulator"
         );
         let private = attributes
             .find(&private_key)
